@@ -1,11 +1,15 @@
 import express from "express";
 import path from "path";
+import dns from "node:dns";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
 import { Pool } from "pg";
 
 dotenv.config();
+
+// Prefer IPv4 to avoid IPv6 network connectivity issues on Render.
+dns.setDefaultResultOrder("ipv4first");
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -79,7 +83,8 @@ app.get("/api/health", async (_req, res) => {
     try {
       await pool.query("SELECT 1");
       database = "connected";
-    } catch {
+    } catch (error) {
+      console.error("Database health check failed:", error);
       database = "error";
     }
   }
@@ -87,6 +92,7 @@ app.get("/api/health", async (_req, res) => {
   res.json({
     status: "ok",
     database,
+    databaseInitialized: databaseReady,
     hasApiKey: Boolean(process.env.GEMINI_API_KEY),
     timestamp: new Date().toISOString(),
   });
