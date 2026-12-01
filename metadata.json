@@ -1,0 +1,6 @@
+{
+  "name": "AI Customer Retention Platform",
+  "description": "Enterprise customer retention operating platform to identify at-risk accounts, explain churn drivers, recommend next best actions, and measure retention impact.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
