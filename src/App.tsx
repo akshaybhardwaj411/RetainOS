@@ -23,6 +23,8 @@ import { OnboardingModal } from './components/onboarding/OnboardingModal';
 import { AuthModal } from './components/auth/AuthModal';
 import { OrgSetupModal } from './components/organization/OrgSetupModal';
 import { AddCustomerModal } from './components/customers/AddCustomerModal';
+import { EditCustomerModal } from './components/customers/EditCustomerModal';
+import { DeleteCustomerConfirmModal } from './components/customers/DeleteCustomerConfirmModal';
 import { ToastContainer } from './components/common/ToastContainer';
 
 const MainContent: React.FC = () => {
@@ -92,6 +94,8 @@ const MainContent: React.FC = () => {
       <AuthModal />
       <OrgSetupModal />
       <AddCustomerModal />
+      <EditCustomerModal />
+      <DeleteCustomerConfirmModal />
       <ToastContainer />
     </div>
   );

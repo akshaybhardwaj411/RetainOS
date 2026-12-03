@@ -43,6 +43,7 @@ export type ActiveModalType =
   | 'none'
   | 'onboarding'
   | 'add-customer'
+  | 'edit-customer'
   | 'execution'
   | 'org-setup'
   | 'auth';
@@ -228,6 +229,15 @@ export interface RetentionContextType {
   deleteDataset: () => void;
   addCustomer: (input: NewCustomerInput) => Customer;
   deleteCustomer: (customerId: string) => void;
+  isEditCustomerOpen: boolean;
+  editingCustomer: Customer | null;
+  openEditCustomer: (customer: Customer) => void;
+  closeEditCustomer: () => void;
+  updateCustomer: (customerId: string, input: NewCustomerInput) => void;
+  customerToDelete: Customer | null;
+  promptDeleteCustomer: (customer: Customer) => void;
+  cancelDeleteCustomer: () => void;
+  confirmDeleteCustomer: () => void;
   isAddCustomerOpen: boolean;
   openAddCustomer: () => void;
   closeAddCustomer: () => void;
@@ -601,6 +611,9 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [orgSetupMode, setOrgSetupMode] = useState<'create' | 'edit'>('create');
 
   const [isAddCustomerOpen, setIsAddCustomerOpen] = useState(false);
+  const [isEditCustomerOpen, setIsEditCustomerOpen] = useState(false);
+  const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
+  const [customerToDelete, setCustomerToDelete] = useState<Customer | null>(null);
 
   const [executionModal, setExecutionModal] = useState<ExecutionModalState>({
     isOpen: false,
@@ -619,6 +632,7 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const getCurrentActiveModal = (): ActiveModalType => {
     if (isOnboardingOpen) return 'onboarding';
     if (isAddCustomerOpen) return 'add-customer';
+    if (isEditCustomerOpen) return 'edit-customer';
     if (executionModal.isOpen) return 'execution';
     if (isOrgSetupOpen) return 'org-setup';
     if (isAuthModalOpen) return 'auth';
@@ -729,6 +743,7 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       setIsOnboardingOpen(state.modal === 'onboarding');
       setIsAddCustomerOpen(state.modal === 'add-customer');
+      setIsEditCustomerOpen(state.modal === 'edit-customer');
       setIsOrgSetupOpen(state.modal === 'org-setup');
       setIsAuthModalOpen(state.modal === 'auth');
       if (state.modal !== 'execution') {
@@ -1285,6 +1300,149 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       return nextList;
     });
+    showToast('Customer Removed', 'Customer record removed from workspace.', 'info');
+  };
+
+  const openEditCustomer = (customer: Customer) => {
+    setEditingCustomer(customer);
+    setIsEditCustomerOpen(true);
+    pushHistorySnapshot({ modal: 'edit-customer' });
+  };
+
+  const closeEditCustomer = () => {
+    setIsEditCustomerOpen(false);
+    setEditingCustomer(null);
+    if (window.history.state?.modal === 'edit-customer') {
+      window.history.back();
+    }
+  };
+
+  const updateCustomer = (customerId: string, input: NewCustomerInput) => {
+    const criticalCutoff = orgSettings.riskThresholdCritical || 80;
+    const atRiskCutoff = orgSettings.riskThresholdAtRisk || 50;
+    const wauChangePercent =
+      input.wauChangePercent ??
+      (input.daysInactive > 14 ? -Math.min(72, Math.round(input.daysInactive * 1.4)) : 6);
+    const coreFeatureAdoptionPercent =
+      input.coreFeatureAdoptionPercent ?? Math.max(18, 88 - input.daysInactive);
+    const licenseUtilizationPercent =
+      input.licenseUtilizationPercent ?? Math.max(22, 90 - input.daysInactive);
+
+    const features = extractFeaturesFromInputs({
+      daysInactive: input.daysInactive,
+      openTickets: input.openTickets,
+      wauChangePercent,
+      coreFeatureAdoptionPercent,
+      licenseUtilizationPercent,
+      arr: input.arr,
+    });
+    const prediction = predictChurnFromFeatures(features, churnModel, criticalCutoff, atRiskCutoff);
+    const score = prediction.probability;
+    const riskLevel = prediction.riskLevel;
+
+    const drivers = prediction.contributions
+      .filter((c) => c.direction === 'increases-risk')
+      .slice(0, 2)
+      .map((c) => `${c.label}: ${c.rawValue} (+${c.impactPercent}% weight)`);
+
+    const reasons: string[] = [];
+    if (input.daysInactive >= 14) {
+      reasons.push(`Inactive for ${input.daysInactive} days across core workflows`);
+    }
+    if (input.openTickets > 0) {
+      reasons.push(`${input.openTickets} open support ticket${input.openTickets > 1 ? 's' : ''}`);
+    }
+    if (reasons.length === 0 && drivers.length > 0 && score >= atRiskCutoff) {
+      reasons.push(...drivers);
+    }
+    if (reasons.length === 0) {
+      reasons.push(
+        score >= atRiskCutoff
+          ? 'Elevated churn risk signal detected from behavioral metrics'
+          : 'Steady usage and healthy account engagement'
+      );
+    }
+
+    const topDriver = prediction.contributions.find(
+      (c) => c.direction === 'increases-risk'
+    )?.key;
+
+    const recommendedAction = deriveRecommendedAction({
+      name: input.name.trim(),
+      company: input.company.trim(),
+      planName: input.planName || 'Growth',
+      arr: input.arr,
+      currency: orgSettings.currency || '$',
+      daysInactive: input.daysInactive,
+      openTickets: input.openTickets,
+      wauChangePercent,
+      coreFeatureAdoptionPercent,
+      licenseUtilizationPercent,
+      churnProbability: score,
+      riskLevel,
+      topDriver,
+    });
+
+    setCustomers((prev) => {
+      const nextList = prev.map((c) => {
+        if (c.id !== customerId) return c;
+        return {
+          ...c,
+          name: input.name.trim(),
+          company: input.company.trim(),
+          contactEmail: input.contactEmail.trim(),
+          industry: input.industry || c.industry,
+          riskLevel,
+          churnProbability: score,
+          customerValue: input.arr,
+          revenueAtRisk: riskLevel === 'healthy' ? 0 : Math.round(input.arr * (score / 100)),
+          primaryRiskReasons: reasons,
+          aiSummary: `${input.company} scored ${score}% churn risk with ${input.daysInactive} days inactive and ${input.openTickets} open tickets.`,
+          recommendedAction,
+          usage: {
+            ...c.usage,
+            daysInactive: input.daysInactive,
+            wauChangePercent,
+            coreFeatureAdoptionPercent,
+            licenseUtilizationPercent,
+          },
+          subscription: {
+            ...c.subscription,
+            planName: input.planName || c.subscription.planName,
+            arr: input.arr,
+          },
+        };
+      });
+      void saveDatasetForOrg(currentOrganization.id, nextList);
+      return nextList;
+    });
+
+    setIsEditCustomerOpen(false);
+    setEditingCustomer(null);
+    replaceHistorySnapshot({ modal: 'none' });
+    showToast('Customer Updated', `${input.name} (${input.company}) updated and re-scored.`, 'success');
+  };
+
+  const promptDeleteCustomer = (customer: Customer) => {
+    setCustomerToDelete(customer);
+  };
+
+  const cancelDeleteCustomer = () => {
+    setCustomerToDelete(null);
+  };
+
+  const confirmDeleteCustomer = () => {
+    if (!customerToDelete) return;
+    const cid = customerToDelete.id;
+    setCustomers((prev) => {
+      const nextList = prev.filter((c) => c.id !== cid);
+      void saveDatasetForOrg(currentOrganization.id, nextList);
+      if (selectedCustomerId === cid) {
+        setSelectedCustomerId(nextList[0]?.id || '');
+      }
+      return nextList;
+    });
+    setCustomerToDelete(null);
     showToast('Customer Removed', 'Customer record removed from workspace.', 'info');
   };
 
@@ -1967,6 +2125,15 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         deleteDataset,
         addCustomer,
         deleteCustomer,
+        isEditCustomerOpen,
+        editingCustomer,
+        openEditCustomer,
+        closeEditCustomer,
+        updateCustomer,
+        customerToDelete,
+        promptDeleteCustomer,
+        cancelDeleteCustomer,
+        confirmDeleteCustomer,
         isAddCustomerOpen,
         openAddCustomer: () => {
           setIsAddCustomerOpen(true);

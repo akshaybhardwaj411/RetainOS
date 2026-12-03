@@ -9,6 +9,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   BrainCircuit,
+  Pencil,
+  Trash2,
 } from 'lucide-react';
 
 export const Customer360View: React.FC = () => {
@@ -21,6 +23,8 @@ export const Customer360View: React.FC = () => {
     goBack,
     openExecutionStep,
     viewAiActionsForCustomer,
+    openEditCustomer,
+    promptDeleteCustomer,
     orgSettings,
     churnModel,
     updateActionOutcome,
@@ -120,6 +124,22 @@ export const Customer360View: React.FC = () => {
         </button>
 
         <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={() => openEditCustomer(c)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors shadow-xs whitespace-nowrap"
+          >
+            <Pencil className="w-3.5 h-3.5 text-slate-500" />
+            <span>Edit</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => promptDeleteCustomer(c)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold transition-colors shadow-xs whitespace-nowrap"
+          >
+            <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+            <span>Delete</span>
+          </button>
           <button
             id="btn-360-ai-actions"
             type="button"

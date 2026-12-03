@@ -12,6 +12,8 @@ import {
   ExternalLink,
   Plus,
   UserPlus,
+  Pencil,
+  Trash2,
 } from 'lucide-react';
 
 const PAGE_SIZE = 25;
@@ -24,6 +26,8 @@ export const CustomersView: React.FC = () => {
     openExecutionStep,
     openOnboarding,
     openAddCustomer,
+    openEditCustomer,
+    promptDeleteCustomer,
   } = useRetention();
 
   const [searchTerm, setSearchTerm] = useState('');
@@ -328,7 +332,23 @@ export const CustomersView: React.FC = () => {
                       className="py-3.5 px-4 text-right whitespace-nowrap"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <div className="flex items-center justify-end gap-2">
+                      <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          id={`btn-edit-${customer.id}`}
+                          onClick={() => openEditCustomer(customer)}
+                          className="p-1.5 text-slate-400 hover:text-blue-600 rounded hover:bg-slate-100 transition-colors"
+                          title="Edit Customer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          id={`btn-delete-${customer.id}`}
+                          onClick={() => promptDeleteCustomer(customer)}
+                          className="p-1.5 text-slate-400 hover:text-rose-600 rounded hover:bg-slate-100 transition-colors"
+                          title="Delete Customer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                         <button
                           id={`btn-act-${customer.id}`}
                           onClick={() => openExecutionStep(customer)}
