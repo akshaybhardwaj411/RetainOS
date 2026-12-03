@@ -1,6 +1,6 @@
 export type RiskLevel = 'healthy' | 'monitor' | 'at-risk' | 'critical';
 
-export type ActionType = 'personal-outreach' | 'support-intervention' | 'retention-offer' | 'automated-campaign' | 'executive-sponsor-call';
+export type ActionType = 'personal-outreach' | 'support-intervention' | 'retention-offer' | 'onboarding-workshop' | 'executive-sponsor-call';
 
 export interface SupportTicket {
   id: string;
@@ -82,49 +82,6 @@ export interface Customer {
   timeline: TimelineEvent[];
   pastActions: RetentionActionRecord[];
   isArchived?: boolean;
-}
-
-export interface Campaign {
-  id: string;
-  name: string;
-  segmentName: string;
-  targetCount: number;
-  actionType: ActionType;
-  status: 'active' | 'completed' | 'draft';
-  startDate: string;
-  openRate: number;
-  responseRate: number;
-  savedRate: number;
-  revenuePreserved: number;
-}
-
-export interface ExperimentVariant {
-  id: string;
-  name: string;
-  type: string;
-  customerCount: number;
-  actionsExecuted: number;
-  responseRate: number;
-  retentionRate: number;
-  revenueSaved: number;
-  isControl?: boolean;
-}
-
-export interface Experiment {
-  id: string;
-  name: string;
-  hypothesis: string;
-  status: 'running' | 'completed' | 'concluded';
-  targetAudience: string;
-  startDate: string;
-  endDate?: string;
-  variants: ExperimentVariant[];
-  winningVariantId?: string;
-  conclusionTakeaway: string;
-  cohort?: string;
-  winner?: string;
-  variantA?: ExperimentVariant;
-  variantB?: ExperimentVariant;
 }
 
 export interface UserProfile {

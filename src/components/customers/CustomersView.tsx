@@ -1,24 +1,36 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useRetention } from '../../context/RetentionContext';
 import { Customer, RiskLevel } from '../../types/retention';
 import {
   Search,
   Filter,
   ArrowUpDown,
+  ChevronLeft,
   ChevronRight,
   ShieldAlert,
   Sparkles,
   ExternalLink,
   Plus,
+  UserPlus,
 } from 'lucide-react';
 
+const PAGE_SIZE = 25;
+
 export const CustomersView: React.FC = () => {
-  const { customers, viewCustomer360, openExecutionModal, openOnboarding } = useRetention();
+  const {
+    customers,
+    orgSettings,
+    viewCustomer360,
+    openExecutionStep,
+    openOnboarding,
+    openAddCustomer,
+  } = useRetention();
 
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedRiskFilter, setSelectedRiskFilter] = useState<RiskLevel | 'all'>('all');
   const [sortBy, setSortBy] = useState<'risk' | 'value' | 'lastActivity'>('risk');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
+  const [currentPage, setCurrentPage] = useState(1);
 
   const filteredCustomers = useMemo(() => {
     let result = [...customers];
@@ -54,6 +66,19 @@ export const CustomersView: React.FC = () => {
 
     return result;
   }, [customers, searchTerm, selectedRiskFilter, sortBy, sortOrder]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [searchTerm, selectedRiskFilter, sortBy, sortOrder, customers.length]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredCustomers.length / PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedCustomers = useMemo(() => {
+    const start = (safePage - 1) * PAGE_SIZE;
+    return filteredCustomers.slice(start, start + PAGE_SIZE);
+  }, [filteredCustomers, safePage]);
+
+  const currency = orgSettings.currency || '$';
 
   const handleSortToggle = (field: 'risk' | 'value' | 'lastActivity') => {
     if (sortBy === field) {
@@ -110,14 +135,26 @@ export const CustomersView: React.FC = () => {
           </p>
         </div>
 
-        <button
-          id="btn-directory-add-customer"
-          onClick={openOnboarding}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-xs transition-colors shrink-0"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span>Upload Customer CSV</span>
-        </button>
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          <button
+            id="btn-directory-manual-add"
+            type="button"
+            onClick={openAddCustomer}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold shadow-xs transition-colors shrink-0 whitespace-nowrap"
+          >
+            <UserPlus className="w-3.5 h-3.5 text-blue-600" />
+            <span>Add Customer</span>
+          </button>
+          <button
+            id="btn-directory-add-customer"
+            type="button"
+            onClick={openOnboarding}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-xs transition-colors shrink-0 whitespace-nowrap"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Upload Customer CSV</span>
+          </button>
+        </div>
       </div>
 
       {/* Filter & Search Bar */}
@@ -195,14 +232,40 @@ export const CustomersView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-xs text-slate-700">
-              {filteredCustomers.length === 0 ? (
+              {paginatedCustomers.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-10 text-center text-slate-400">
-                    No customers match the current criteria.
+                  <td colSpan={7} className="py-10 text-center text-slate-500">
+                    {customers.length === 0 ? (
+                      <div className="space-y-3">
+                        <p className="text-xs font-medium text-slate-600">
+                          No customer dataset is currently loaded.
+                        </p>
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          <button
+                            type="button"
+                            onClick={openOnboarding}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>Import Customer CSV</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={openAddCustomer}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors whitespace-nowrap"
+                          >
+                            <UserPlus className="w-3.5 h-3.5 text-blue-600" />
+                            <span>Add Customer Manually</span>
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      'No customers match the current criteria.'
+                    )}
                   </td>
                 </tr>
               ) : (
-                filteredCustomers.map((customer) => (
+                paginatedCustomers.map((customer) => (
                   <tr
                     key={customer.id}
                     id={`customer-row-${customer.id}`}
@@ -230,18 +293,18 @@ export const CustomersView: React.FC = () => {
                     </td>
 
                     {/* Customer Value */}
-                    <td className="py-3.5 px-3 font-semibold text-slate-900 whitespace-nowrap">
-                      ${customer.customerValue.toLocaleString()}
+                    <td className="py-3.5 px-3 font-semibold text-slate-900 whitespace-nowrap tabular-nums">
+                      {currency}{customer.customerValue.toLocaleString()}
                     </td>
 
                     {/* Revenue at Risk */}
-                    <td className="py-3.5 px-3 whitespace-nowrap">
+                    <td className="py-3.5 px-3 whitespace-nowrap tabular-nums">
                       {customer.revenueAtRisk > 0 ? (
                         <span className="font-semibold text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-100">
-                          ${customer.revenueAtRisk.toLocaleString()}
+                          {currency}{customer.revenueAtRisk.toLocaleString()}
                         </span>
                       ) : (
-                        <span className="text-slate-400 font-medium">$0</span>
+                        <span className="text-slate-400 font-medium">{currency}0</span>
                       )}
                     </td>
 
@@ -251,10 +314,13 @@ export const CustomersView: React.FC = () => {
                     </td>
 
                     {/* Recommended Action */}
-                    <td className="py-3.5 px-3 max-w-xs">
-                      <span className="text-blue-700 font-medium truncate block bg-blue-50/80 px-2 py-0.5 rounded text-[11px] border border-blue-100/60">
+                    <td className="py-3.5 px-3 max-w-xs" title={customer.recommendedAction.rationale}>
+                      <p className="text-blue-700 font-semibold truncate">
                         {customer.recommendedAction.title}
-                      </span>
+                      </p>
+                      <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                        {customer.recommendedAction.rationale}
+                      </p>
                     </td>
 
                     {/* Actions */}
@@ -265,7 +331,7 @@ export const CustomersView: React.FC = () => {
                       <div className="flex items-center justify-end gap-2">
                         <button
                           id={`btn-act-${customer.id}`}
-                          onClick={() => openExecutionModal(customer)}
+                          onClick={() => openExecutionStep(customer)}
                           className="px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-700 text-white font-medium text-[11px] shadow-xs transition-colors"
                         >
                           Act
@@ -287,10 +353,40 @@ export const CustomersView: React.FC = () => {
           </table>
         </div>
 
-        {/* Directory Footer summary */}
-        <div className="p-3 bg-slate-50/60 border-t border-slate-200 text-xs text-slate-500 flex items-center justify-between">
-          <span>Showing {filteredCustomers.length} of {customers.length} total customer accounts</span>
-          <span className="font-medium text-slate-700">Click any row to open Customer 360 Profile</span>
+        {/* Directory Footer summary & pagination */}
+        <div className="p-3 bg-slate-50/60 border-t border-slate-200 text-xs text-slate-500 flex flex-wrap items-center justify-between gap-3">
+          <span className="tabular-nums">
+            Showing {filteredCustomers.length === 0 ? 0 : (safePage - 1) * PAGE_SIZE + 1}–
+            {Math.min(safePage * PAGE_SIZE, filteredCustomers.length)} of{' '}
+            {filteredCustomers.length.toLocaleString()} customers
+          </span>
+          {totalPages > 1 ? (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed font-medium"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Prev</span>
+              </button>
+              <span className="text-slate-700 font-semibold tabular-nums">
+                Page {safePage} of {totalPages.toLocaleString()}
+              </span>
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed font-medium"
+              >
+                <span>Next</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : (
+            <span className="font-medium text-slate-700">Click any row to open Customer 360 Profile</span>
+          )}
         </div>
       </div>
     </div>

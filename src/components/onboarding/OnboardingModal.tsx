@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import { useRetention } from '../../context/RetentionContext';
 import {
   X,
@@ -7,71 +7,157 @@ import {
   CheckCircle2,
   ArrowRight,
   AlertCircle,
-  Sparkles,
+  Download,
+  Loader2,
 } from 'lucide-react';
+import {
+  parseCsvTextAsync,
+  buildCustomersFromCsvRowsAsync,
+  CSV_HEADER_TEMPLATE,
+  MAX_CSV_IMPORT_ROWS,
+} from '../../utils/csvParser';
+import { Customer } from '../../types/retention';
 
 export const OnboardingModal: React.FC = () => {
-  const { isOnboardingOpen, closeOnboarding, importCsvCustomers, showToast } = useRetention();
+  const { isOnboardingOpen, closeOnboarding, importCustomers, orgSettings, showToast, churnModel } =
+    useRetention();
 
-  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
-  const [fileName, setFileName] = useState('enterprise_accounts_q3_telemetry.csv');
-  const [fileSize, setFileSize] = useState('142 KB');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [step, setStep] = useState<'upload' | 'preview'>('upload');
+  const [fileName, setFileName] = useState('');
+  const [fileSize, setFileSize] = useState('');
   const [isDragging, setIsDragging] = useState(false);
-
-  // Field mapping state
-  const [mappings, setMappings] = useState({
-    customerName: 'account_name',
-    company: 'company_legal_name',
-    email: 'primary_contact_email',
-    arr: 'annual_recurring_revenue',
-    lastActive: 'last_login_timestamp',
-    supportTickets: 'unresolved_ticket_count',
-  });
+  const [isParsing, setIsParsing] = useState(false);
+  const [parsedCustomers, setParsedCustomers] = useState<Customer[]>([]);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [noticeMsg, setNoticeMsg] = useState('');
+  const [replaceExisting, setReplaceExisting] = useState(true);
 
   if (!isOnboardingOpen) return null;
 
-  const sampleRows = [
-    { name: 'AcroScale Systems', company: 'AcroScale Corp', arr: '$48,000', lastActive: '2 days ago', tickets: '1' },
-    { name: 'FinVertex Labs', company: 'FinVertex Technologies', arr: '$72,000', lastActive: '14 days ago', tickets: '3' },
-    { name: 'Skyline Logistics', company: 'Skyline Express Ltd', arr: '$32,000', lastActive: '45 days ago', tickets: '4' },
-  ];
+  const processCsvText = async (text: string, name: string, sizeLabel: string) => {
+    setErrorMsg('');
+    setNoticeMsg('');
+    setIsParsing(true);
+
+    try {
+      const { rows, totalDetectedRows, truncated } = await parseCsvTextAsync(text);
+      if (rows.length === 0) {
+        setParsedCustomers([]);
+        setErrorMsg(
+          'No valid customer rows found. Ensure your CSV has a header row (e.g., name,company,email,arr,days_inactive,open_tickets).'
+        );
+        return;
+      }
+
+      const customers = await buildCustomersFromCsvRowsAsync(
+        rows,
+        orgSettings.riskThresholdCritical || 80,
+        orgSettings.riskThresholdAtRisk || 50,
+        orgSettings.currency || '$',
+        churnModel
+      );
+
+      setFileName(name);
+      setFileSize(sizeLabel);
+      setParsedCustomers(customers);
+
+      if (truncated) {
+        setNoticeMsg(
+          `Loaded the first ${MAX_CSV_IMPORT_ROWS.toLocaleString()} of ${totalDetectedRows.toLocaleString()} rows to keep your browser responsive.`
+        );
+      }
+    } catch {
+      setErrorMsg('Failed to parse CSV file. Please check the file formatting.');
+    } finally {
+      setIsParsing(false);
+    }
+  };
+
+  const handleFile = async (file: File) => {
+    if (!file.name.toLowerCase().endsWith('.csv') && file.type !== 'text/csv') {
+      setErrorMsg('Please select a valid .csv file.');
+      return;
+    }
+    try {
+      const text = await file.text();
+      const kb = Math.max(1, Math.round(file.size / 1024));
+      await processCsvText(text, file.name, `${kb.toLocaleString()} KB`);
+    } catch {
+      setErrorMsg('Unable to read the selected file.');
+    }
+  };
+
+  const handleDownloadTemplate = () => {
+    const blob = new Blob([CSV_HEADER_TEMPLATE], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'retainai_customers_template.csv';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
 
   const handleCompleteImport = () => {
-    importCsvCustomers(sampleRows);
-    showToast('Import Complete', '18 customer accounts successfully synchronized and scored.', 'success');
+    if (parsedCustomers.length === 0) return;
+    importCustomers(parsedCustomers, replaceExisting);
+    showToast(
+      'CSV Imported',
+      `${parsedCustomers.length.toLocaleString()} customer accounts imported and saved.`,
+      'success'
+    );
+    setStep('upload');
+    setFileName('');
+    setParsedCustomers([]);
+    setNoticeMsg('');
     closeOnboarding();
-    setStep(1);
   };
+
+  const currency = orgSettings.currency || '$';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs">
-      <div className="bg-white border border-slate-200 rounded-2xl shadow-2xl w-full max-w-xl max-h-[90vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+      <div className="bg-white border border-slate-200 rounded-2xl shadow-2xl w-full max-w-xl max-h-[90vh] flex flex-col overflow-hidden">
         {/* Header */}
         <div className="p-5 border-b border-slate-200 flex items-center justify-between bg-slate-50/60">
           <div>
-            <span className="text-[11px] font-semibold text-blue-600 uppercase tracking-wider">
-              Step {step} of 4: Customer Data Ingestion
-            </span>
             <h2 className="text-base font-bold text-slate-900">
-              {step === 1 && 'Upload Customer Data (CSV)'}
-              {step === 2 && 'Map CSV Headers to Platform Schema'}
-              {step === 3 && 'Validation & Schema Preview'}
-              {step === 4 && 'Import & AI Model Scoring'}
+              {step === 'upload' ? 'Import Customer Data (CSV)' : 'Review Customer Records'}
             </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {step === 'upload'
+                ? 'Upload a CSV export to score accounts and load them into your workspace.'
+                : `${parsedCustomers.length.toLocaleString()} customers parsed and ready to import.`}
+            </p>
           </div>
           <button
+            type="button"
             onClick={closeOnboarding}
             className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition-colors"
+            aria-label="Close modal"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Step Body */}
-        <div className="p-6 overflow-y-auto flex-1">
-          {/* Step 1: Upload */}
-          {step === 1 && (
-            <div className="space-y-4">
+        {/* Body */}
+        <div className="p-6 overflow-y-auto flex-1 space-y-4">
+          {step === 'upload' && (
+            <>
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+                <span>Columns: name, company, email, arr, days_inactive, open_tickets</span>
+                <button
+                  type="button"
+                  onClick={handleDownloadTemplate}
+                  className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-700 font-semibold whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>CSV Template</span>
+                </button>
+              </div>
+
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -81,153 +167,125 @@ export const OnboardingModal: React.FC = () => {
                 onDrop={(e) => {
                   e.preventDefault();
                   setIsDragging(false);
-                  if (e.dataTransfer.files?.[0]) {
-                    setFileName(e.dataTransfer.files[0].name);
-                    setFileSize(`${Math.round(e.dataTransfer.files[0].size / 1024)} KB`);
-                  }
+                  const file = e.dataTransfer.files?.[0];
+                  if (file) void handleFile(file);
                 }}
                 className={`border-2 border-dashed rounded-xl p-8 text-center transition-colors ${
                   isDragging ? 'border-blue-500 bg-blue-50/50' : 'border-slate-200 hover:border-slate-300'
                 }`}
               >
-                <UploadCloud className="w-8 h-8 text-blue-600 mx-auto mb-2" />
-                <p className="text-xs font-bold text-slate-800">
-                  Drag and drop customer CSV file here
-                </p>
-                <p className="text-[11px] text-slate-400 mt-1">
-                  Supports Salesforce, HubSpot, Stripe, or custom CSV exports
-                </p>
-                <label className="inline-block mt-3 px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-lg cursor-pointer transition-colors">
-                  <span>Browse local files</span>
-                  <input
-                    type="file"
-                    accept=".csv"
-                    className="hidden"
-                    onChange={(e) => {
-                      if (e.target.files?.[0]) {
-                        setFileName(e.target.files[0].name);
-                        setFileSize(`${Math.round(e.target.files[0].size / 1024)} KB`);
-                      }
-                    }}
-                  />
-                </label>
+                {isParsing ? (
+                  <div className="py-2 space-y-2">
+                    <Loader2 className="w-8 h-8 text-blue-600 mx-auto animate-spin" />
+                    <p className="text-xs font-bold text-slate-800">
+                      Parsing and scoring customer dataset...
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <UploadCloud className="w-8 h-8 text-blue-600 mx-auto mb-2" />
+                    <p className="text-xs font-bold text-slate-800">
+                      Drag and drop customer CSV file here
+                    </p>
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      Supports Salesforce, HubSpot, Stripe, or custom CSV exports
+                    </p>
+                    <label className="inline-block mt-3 px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg cursor-pointer transition-colors">
+                      <span>Browse local files</span>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept=".csv,text/csv"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) void handleFile(file);
+                        }}
+                      />
+                    </label>
+                  </>
+                )}
               </div>
 
-              {fileName && (
-                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between text-xs">
-                  <div className="flex items-center gap-2">
-                    <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
-                    <div>
-                      <span className="font-semibold text-slate-800">{fileName}</span>
-                      <span className="text-slate-400 ml-2">({fileSize})</span>
-                    </div>
-                  </div>
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+              {errorMsg && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 mt-0.5 shrink-0" />
+                  <span>{errorMsg}</span>
                 </div>
               )}
-            </div>
-          )}
 
-          {/* Step 2: Map Fields */}
-          {step === 2 && (
-            <div className="space-y-3">
-              <p className="text-xs text-slate-500">
-                Verify auto-detected CSV headers corresponding to core customer retention signals:
-              </p>
-
-              <div className="space-y-2.5">
-                {[
-                  { field: 'Customer Name', key: 'customerName', defaultCol: 'account_name' },
-                  { field: 'Company Legal Name', key: 'company', defaultCol: 'company_legal_name' },
-                  { field: 'Primary Contact Email', key: 'email', defaultCol: 'primary_contact_email' },
-                  { field: 'Annual Recurring Revenue (ARR)', key: 'arr', defaultCol: 'annual_recurring_revenue' },
-                  { field: 'Last Activity / Login', key: 'lastActive', defaultCol: 'last_login_timestamp' },
-                  { field: 'Open Support Tickets', key: 'supportTickets', defaultCol: 'unresolved_ticket_count' },
-                ].map((item) => (
-                  <div
-                    key={item.key}
-                    className="flex items-center justify-between p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs"
-                  >
-                    <span className="font-medium text-slate-700">{item.field}</span>
-                    <select
-                      value={(mappings as any)[item.key]}
-                      onChange={(e) =>
-                        setMappings({ ...mappings, [item.key]: e.target.value })
-                      }
-                      className="text-xs font-mono bg-white border border-slate-200 rounded px-2 py-1 text-blue-700 font-semibold focus:outline-none"
-                    >
-                      <option value={item.defaultCol}>{item.defaultCol}</option>
-                      <option value="custom_col">custom_export_field</option>
-                      <option value="skip">-- Skip Field --</option>
-                    </select>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Step 3: Validate */}
-          {step === 3 && (
-            <div className="space-y-4">
-              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-900 flex items-start gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 mt-0.5 shrink-0" />
-                <span>
-                  Validation passed: 18 valid customer records detected, 0 schema errors, 100% telemetry fields populated.
-                </span>
-              </div>
-
-              <div>
-                <span className="text-xs font-bold text-slate-800 block mb-1">
-                  Preview Sample Records
-                </span>
-                <div className="border border-slate-200 rounded-lg overflow-hidden text-xs">
-                  <table className="w-full text-left">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 text-[11px]">
-                      <tr>
-                        <th className="p-2">Customer</th>
-                        <th className="p-2">ARR</th>
-                        <th className="p-2">Last Active</th>
-                        <th className="p-2">Tickets</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {sampleRows.map((r, i) => (
-                        <tr key={i}>
-                          <td className="p-2 font-semibold text-slate-800">{r.name}</td>
-                          <td className="p-2 text-slate-700">{r.arr}</td>
-                          <td className="p-2 text-slate-500">{r.lastActive}</td>
-                          <td className="p-2 text-slate-700">{r.tickets}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+              {noticeMsg && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-amber-600 mt-0.5 shrink-0" />
+                  <span>{noticeMsg}</span>
                 </div>
-              </div>
-            </div>
+              )}
+
+              {fileName && parsedCustomers.length > 0 && (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span className="font-semibold text-slate-800 truncate">{fileName}</span>
+                    <span className="text-slate-400 shrink-0">({fileSize})</span>
+                    <span className="text-emerald-700 font-semibold shrink-0 tabular-nums">
+                      · {parsedCustomers.length.toLocaleString()} rows
+                    </span>
+                  </div>
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                </div>
+              )}
+
+              <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={replaceExisting}
+                  onChange={(e) => setReplaceExisting(e.target.checked)}
+                  className="rounded border-slate-300 accent-blue-600"
+                />
+                <span>Replace existing customers in directory with this CSV</span>
+              </label>
+            </>
           )}
 
-          {/* Step 4: Import */}
-          {step === 4 && (
-            <div className="space-y-4 text-center py-4">
-              <div className="w-12 h-12 rounded-full bg-blue-50 text-blue-600 flex items-center justify-center mx-auto border border-blue-200">
-                <Sparkles className="w-6 h-6" />
-              </div>
-              <div>
-                <h3 className="text-base font-bold text-slate-900">Ready to Ingest &amp; Score</h3>
-                <p className="text-xs text-slate-500 max-w-sm mx-auto mt-1">
-                  Click below to synchronize records into the Customer Directory and run initial Churn Risk probability calculations.
-                </p>
-              </div>
+          {step === 'preview' && (
+            <div className="border border-slate-200 rounded-lg overflow-hidden text-xs">
+              <table className="w-full text-left">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 text-[11px]">
+                  <tr>
+                    <th className="p-2.5">Customer</th>
+                    <th className="p-2.5">Company</th>
+                    <th className="p-2.5">ARR</th>
+                    <th className="p-2.5">Inactive</th>
+                    <th className="p-2.5 text-right">Churn Risk</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {parsedCustomers.slice(0, 8).map((c) => (
+                    <tr key={c.id}>
+                      <td className="p-2.5 font-semibold text-slate-800">{c.name}</td>
+                      <td className="p-2.5 text-slate-600">{c.company}</td>
+                      <td className="p-2.5 text-slate-700 tabular-nums">
+                        {currency}
+                        {c.customerValue.toLocaleString()}
+                      </td>
+                      <td className="p-2.5 text-slate-500 tabular-nums">{c.usage.daysInactive}d</td>
+                      <td className="p-2.5 text-right font-semibold tabular-nums">
+                        {c.churnProbability}%
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
         </div>
 
         {/* Footer */}
         <div className="p-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
-          {step > 1 ? (
+          {step === 'preview' ? (
             <button
               type="button"
-              onClick={() => setStep((s) => ((s - 1) as any))}
+              onClick={() => setStep('upload')}
               className="px-3 py-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900"
             >
               Back
@@ -236,13 +294,14 @@ export const OnboardingModal: React.FC = () => {
             <div />
           )}
 
-          {step < 4 ? (
+          {step === 'upload' ? (
             <button
               type="button"
-              onClick={() => setStep((s) => ((s + 1) as any))}
-              className="inline-flex items-center gap-1 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-lg shadow-xs transition-colors"
+              disabled={isParsing || parsedCustomers.length === 0}
+              onClick={() => setStep('preview')}
+              className="inline-flex items-center gap-1 px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-bold rounded-lg transition-colors"
             >
-              <span>Next</span>
+              <span>Preview Records</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           ) : (
@@ -250,10 +309,10 @@ export const OnboardingModal: React.FC = () => {
               id="btn-confirm-import-csv"
               type="button"
               onClick={handleCompleteImport}
-              className="inline-flex items-center gap-1.5 px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg shadow-xs transition-colors"
+              className="inline-flex items-center gap-1.5 px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg transition-colors"
             >
               <CheckCircle2 className="w-4 h-4" />
-              <span>Complete Ingestion</span>
+              <span>Import {parsedCustomers.length.toLocaleString()} Customers</span>
             </button>
           )}
         </div>

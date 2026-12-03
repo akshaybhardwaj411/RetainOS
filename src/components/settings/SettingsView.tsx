@@ -3,349 +3,428 @@ import { useRetention } from '../../context/RetentionContext';
 import {
   Save,
   Sliders,
-  Bell,
-  Building,
-  Sparkles,
-  Shield,
-  CheckCircle2,
-  Users,
   Building2,
-  SlidersHorizontal,
-  Target,
-  Clock,
-  UserCheck,
+  UploadCloud,
   LogOut,
-  Lock,
-  Plus,
-  ArrowRight,
-  ExternalLink,
+  User,
+  Database,
+  BrainCircuit,
+  Trash2,
+  RefreshCw,
+  UserPlus,
 } from 'lucide-react';
+
+const INDUSTRIES = [
+  'B2B SaaS & Cloud Infrastructure',
+  'Artificial Intelligence & ML Platforms',
+  'Fintech & Payment Solutions',
+  'Healthcare & Life Sciences Tech',
+  'E-commerce & Retail Technologies',
+  'Enterprise Cyber Security',
+  'Data Infrastructure & Developer Tools',
+];
 
 export const SettingsView: React.FC = () => {
   const {
     orgSettings,
-    setOrgSettings,
-    showToast,
+    updateOrgSettings,
     currentOrganization,
-    openOrgSetup,
     currentUser,
-    openAuthModal,
+    openOnboarding,
+    openAddCustomer,
     logout,
-    organizations,
-    switchOrganization,
+    customers,
+    churnModel,
+    deleteDataset,
+    deleteChurnModel,
+    retrainChurnModel,
+    setCurrentTab,
   } = useRetention();
 
   const [orgName, setOrgName] = useState(currentOrganization?.name || orgSettings.name);
+  const [industry, setIndustry] = useState(currentOrganization?.industry || orgSettings.industry);
+  const [currency, setCurrency] = useState(currentOrganization?.currency || orgSettings.currency || '$');
   const [criticalThreshold, setCriticalThreshold] = useState(
-    currentOrganization?.riskThresholdCritical ?? orgSettings.criticalRiskThreshold ?? 80
+    currentOrganization?.riskThresholdCritical ?? orgSettings.riskThresholdCritical ?? 80
   );
   const [atRiskThreshold, setAtRiskThreshold] = useState(
-    currentOrganization?.riskThresholdAtRisk ?? orgSettings.atRiskThreshold ?? 50
+    currentOrganization?.riskThresholdAtRisk ?? orgSettings.riskThresholdAtRisk ?? 50
   );
-  const [slackAlerts, setSlackAlerts] = useState(
-    currentOrganization?.slackAlertsEnabled ?? orgSettings.slackAlertsEnabled ?? true
-  );
-  const [emailAlerts, setEmailAlerts] = useState(
-    currentOrganization?.emailAlertsEnabled ?? orgSettings.emailAlertsEnabled ?? true
-  );
-  const [currency, setCurrency] = useState(currentOrganization?.currency || orgSettings.currency || 'USD');
-  const [targetNrr, setTargetNrr] = useState(currentOrganization?.targetNrrPercent || 115);
-  const [slaHours, setSlaHours] = useState(currentOrganization?.slaHoursCritical || 24);
+
+  const [confirmDeleteDataset, setConfirmDeleteDataset] = useState(false);
+  const [confirmDeleteModel, setConfirmDeleteModel] = useState(false);
 
   useEffect(() => {
     if (currentOrganization) {
       setOrgName(currentOrganization.name);
+      setIndustry(currentOrganization.industry);
+      setCurrency(currentOrganization.currency || '$');
       setCriticalThreshold(currentOrganization.riskThresholdCritical || 80);
       setAtRiskThreshold(currentOrganization.riskThresholdAtRisk || 50);
-      setSlackAlerts(currentOrganization.slackAlertsEnabled ?? true);
-      setEmailAlerts(currentOrganization.emailAlertsEnabled ?? true);
-      setCurrency(currentOrganization.currency || '$');
-      setTargetNrr(currentOrganization.targetNrrPercent || 115);
-      setSlaHours(currentOrganization.slaHoursCritical || 24);
     }
   }, [currentOrganization]);
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    setOrgSettings({
-      ...orgSettings,
-      name: orgName,
+    updateOrgSettings({
+      name: orgName.trim() || currentOrganization.name,
+      industry,
+      currency,
       riskThresholdCritical: criticalThreshold,
       riskThresholdAtRisk: atRiskThreshold,
       criticalRiskThreshold: criticalThreshold,
       atRiskThreshold: atRiskThreshold,
-      slackAlertsEnabled: slackAlerts,
-      emailAlertsEnabled: emailAlerts,
-      currency: currency,
     });
-    showToast('Workspace Settings Saved', 'Retention thresholds and preferences successfully synchronized.', 'success');
   };
 
   return (
-    <div className="space-y-6 max-w-5xl mx-auto pb-16">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div>
-          <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
-            Organization & Workspace Settings
-          </h1>
-          <p className="text-xs sm:text-sm text-slate-500 mt-1">
-            Manage multi-tenant retention objectives, risk detection sensitivity, and user access.
-          </p>
+    <div className="space-y-6 max-w-3xl mx-auto pb-16">
+      <div>
+        <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
+          Settings
+        </h1>
+        <p className="text-xs sm:text-sm text-slate-500 mt-1">
+          Configure your organization profile, churn thresholds, dataset, and ML prediction model.
+        </p>
+      </div>
+
+      {/* Account Card */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-10 h-10 rounded-full bg-slate-900 text-white flex items-center justify-center font-bold text-xs shrink-0">
+            <User className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-sm font-bold text-slate-900 truncate">{currentUser.name}</p>
+            <p className="text-xs text-slate-500 truncate tabular-nums">
+              {currentUser.email} · {customers.length.toLocaleString()} accounts loaded
+            </p>
+          </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
           <button
             type="button"
-            id="btn-settings-open-org-wizard"
-            onClick={() => openOrgSetup('edit')}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-xs transition"
+            id="btn-settings-add-customer"
+            onClick={openAddCustomer}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
           >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>Launch Org Setup Wizard</span>
+            <UserPlus className="w-3.5 h-3.5 text-blue-600" />
+            <span>Add Customer</span>
+          </button>
+          <button
+            type="button"
+            id="btn-settings-import-csv"
+            onClick={openOnboarding}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+          >
+            <UploadCloud className="w-3.5 h-3.5 text-blue-600" />
+            <span>Import CSV</span>
+          </button>
+          <button
+            type="button"
+            id="btn-settings-logout"
+            onClick={logout}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-50 border border-rose-200 hover:bg-rose-100 text-rose-700 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Sign Out</span>
           </button>
         </div>
       </div>
 
-      {/* Organization Overview Card */}
-      <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 shadow-xs space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-slate-100 gap-2">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-lg bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600 font-bold">
-              <Building2 className="w-5 h-5" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h2 className="text-sm font-bold text-slate-900">{currentOrganization.name}</h2>
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 uppercase">
-                  {currentOrganization.planTier || 'enterprise'}
-                </span>
-              </div>
-              <p className="text-xs text-slate-400">
-                Workspace Domain: {currentOrganization.domain} · {currentOrganization.industry}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <select
-              value={currentOrganization.id}
-              onChange={(e) => switchOrganization(e.target.value)}
-              className="text-xs px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-slate-700 font-medium outline-hidden"
-            >
-              {organizations.map((org) => (
-                <option key={org.id} value={org.id}>
-                  {org.name} ({org.planTier})
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={() => openOrgSetup('create')}
-              className="text-xs px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium rounded-lg transition flex items-center gap-1"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>New Org</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Org Metric Benchmarks */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <div className="p-3 bg-slate-50 rounded-lg border border-slate-100">
-            <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block mb-1">
-              Target Net Retention (NRR)
-            </span>
-            <div className="flex items-baseline gap-1.5">
-              <span className="text-lg font-bold text-indigo-600">{currentOrganization.targetNrrPercent}%</span>
-              <span className="text-xs text-slate-400">annual benchmark</span>
-            </div>
-          </div>
-
-          <div className="p-3 bg-slate-50 rounded-lg border border-slate-100">
-            <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block mb-1">
-              Critical SLA Response Window
-            </span>
-            <div className="flex items-baseline gap-1.5">
-              <span className="text-lg font-bold text-amber-600">{currentOrganization.slaHoursCritical} Hours</span>
-              <span className="text-xs text-slate-400">high-risk alerts</span>
-            </div>
-          </div>
-
-          <div className="p-3 bg-slate-50 rounded-lg border border-slate-100">
-            <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block mb-1">
-              Team Seats & Access
-            </span>
-            <div className="flex items-baseline gap-1.5">
-              <span className="text-lg font-bold text-slate-800">{currentOrganization.teamMembers?.length || 1} Members</span>
-              <span className="text-xs text-slate-400">RBAC active</span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* User Identity & Persona Switcher */}
-      <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 shadow-xs space-y-4">
-        <div className="flex items-center justify-between pb-2 border-b border-slate-100">
-          <div className="flex items-center gap-2">
-            <Shield className="w-4 h-4 text-slate-500" />
-            <h2 className="text-sm font-bold text-slate-900">Current User Identity & Role</h2>
-          </div>
-          <button
-            type="button"
-            id="btn-settings-switch-persona"
-            onClick={() => openAuthModal('personas')}
-            className="text-xs text-indigo-600 hover:text-indigo-800 font-semibold flex items-center gap-1 hover:underline"
-          >
-            <UserCheck className="w-3.5 h-3.5" />
-            <span>Switch Demo Persona</span>
-          </button>
-        </div>
-
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between p-3.5 bg-slate-50 rounded-xl border border-slate-200/80 gap-3">
-          <div className="flex items-center gap-3">
-            <div className="w-11 h-11 rounded-xl bg-slate-900 text-white flex items-center justify-center font-bold text-sm">
-              {currentUser.avatar || currentUser.name.slice(0, 2).toUpperCase()}
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-bold text-slate-900">{currentUser.name}</span>
-                <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-100">
-                  {currentUser.role}
-                </span>
-              </div>
-              <p className="text-xs text-slate-500">{currentUser.email} · {currentUser.department}</p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => openAuthModal('signin')}
-              className="px-3 py-1.5 bg-white border border-slate-200 text-slate-700 text-xs font-medium rounded-lg hover:bg-slate-100 transition flex items-center gap-1.5"
-            >
-              <Lock className="w-3.5 h-3.5 text-slate-400" />
-              <span>Change Sign-In</span>
-            </button>
-            <button
-              type="button"
-              onClick={logout}
-              className="px-3 py-1.5 bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium rounded-lg hover:bg-rose-100 transition flex items-center gap-1.5"
-            >
-              <LogOut className="w-3.5 h-3.5 text-rose-500" />
-              <span>Sign Out</span>
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Main Settings Form */}
+      {/* Organization & Threshold Form */}
       <form onSubmit={handleSave} className="space-y-6">
-        {/* Risk Threshold Sliders */}
-        <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 shadow-xs space-y-4">
-          <div className="flex items-center gap-2 pb-2 border-b border-slate-100">
-            <Sliders className="w-4 h-4 text-slate-500" />
-            <h2 className="text-sm font-bold text-slate-900">Risk Threshold Sensitivity & Calibration</h2>
+        <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
+          <div className="flex items-center gap-2 pb-3 border-b border-slate-100">
+            <Building2 className="w-4 h-4 text-blue-600" />
+            <h2 className="text-sm font-bold text-slate-900">Organization Profile</h2>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="sm:col-span-2">
+              <label htmlFor="settings-org-name" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Organization Name
+              </label>
+              <input
+                id="settings-org-name"
+                type="text"
+                required
+                value={orgName}
+                onChange={(e) => setOrgName(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-hidden"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="settings-industry" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Industry
+              </label>
+              <select
+                id="settings-industry"
+                value={industry}
+                onChange={(e) => setIndustry(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:ring-2 focus:ring-blue-500 outline-hidden"
+              >
+                {INDUSTRIES.map((ind) => (
+                  <option key={ind} value={ind}>
+                    {ind}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="settings-currency" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Currency
+              </label>
+              <select
+                id="settings-currency"
+                value={currency}
+                onChange={(e) => setCurrency(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:ring-2 focus:ring-blue-500 outline-hidden"
+              >
+                <option value="$">USD ($)</option>
+                <option value="€">EUR (€)</option>
+                <option value="£">GBP (£)</option>
+                <option value="₹">INR (₹)</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
+          <div className="flex items-center gap-2 pb-3 border-b border-slate-100">
+            <Sliders className="w-4 h-4 text-blue-600" />
+            <h2 className="text-sm font-bold text-slate-900">Churn Risk Thresholds</h2>
           </div>
 
           <div className="space-y-4">
             <div>
-              <div className="flex items-center justify-between text-xs font-semibold mb-1">
-                <span className="text-rose-700">Critical Risk Trigger Level</span>
-                <span className="font-bold text-slate-900">{criticalThreshold}% churn probability</span>
+              <div className="flex items-center justify-between text-xs font-semibold mb-1.5">
+                <span className="text-rose-700">Critical Risk Cutoff</span>
+                <span className="font-bold text-slate-900 tabular-nums">≥ {criticalThreshold}%</span>
               </div>
               <input
                 type="range"
                 min={60}
                 max={95}
+                step={5}
                 value={criticalThreshold}
                 onChange={(e) => setCriticalThreshold(Number(e.target.value))}
                 className="w-full accent-rose-600 cursor-pointer"
               />
-              <p className="text-[11px] text-slate-400 mt-1">
-                Accounts scoring above this cutoff trigger immediate CS SLA timers and executive escalation.
+              <p className="text-[11px] text-slate-500 mt-1">
+                Customers with churn probability above this score are flagged as Critical.
               </p>
             </div>
 
             <div>
-              <div className="flex items-center justify-between text-xs font-semibold mb-1">
-                <span className="text-amber-700">At-Risk Early Warning Trigger</span>
-                <span className="font-bold text-slate-900">{atRiskThreshold}% churn probability</span>
+              <div className="flex items-center justify-between text-xs font-semibold mb-1.5">
+                <span className="text-amber-700">At-Risk Warning Cutoff</span>
+                <span className="font-bold text-slate-900 tabular-nums">≥ {atRiskThreshold}%</span>
               </div>
               <input
                 type="range"
                 min={30}
-                max={60}
+                max={65}
+                step={5}
                 value={atRiskThreshold}
                 onChange={(e) => setAtRiskThreshold(Number(e.target.value))}
                 className="w-full accent-amber-600 cursor-pointer"
               />
-              <p className="text-[11px] text-slate-400 mt-1">
-                Accounts scoring above this cutoff enter proactive monitoring and automated adoption review workflows.
+              <p className="text-[11px] text-slate-500 mt-1">
+                Customers with churn probability above this score are marked At Risk.
               </p>
             </div>
           </div>
         </div>
 
-        {/* Alert Notifications */}
-        <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 shadow-xs space-y-4">
-          <div className="flex items-center gap-2 pb-2 border-b border-slate-100">
-            <Bell className="w-4 h-4 text-slate-500" />
-            <h2 className="text-sm font-bold text-slate-900">Retention Alert Channels</h2>
-          </div>
-
-          <div className="space-y-3">
-            <label className="flex items-center justify-between p-3 bg-slate-50 rounded-lg border border-slate-100 cursor-pointer">
-              <div>
-                <p className="text-xs font-semibold text-slate-800">Email Alerts for Critical Churn</p>
-                <p className="text-[11px] text-slate-400">
-                  Send automated digest to account owners when churn score spikes &gt;{criticalThreshold}%.
-                </p>
-              </div>
-              <input
-                type="checkbox"
-                checked={emailAlerts}
-                onChange={(e) => setEmailAlerts(e.target.checked)}
-                className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-              />
-            </label>
-
-            <label className="flex items-center justify-between p-3 bg-slate-50 rounded-lg border border-slate-100 cursor-pointer">
-              <div>
-                <p className="text-xs font-semibold text-slate-800">Slack Dispatch Channel</p>
-                <p className="text-[11px] text-slate-400">
-                  Post real-time priority alerts to #customer-retention webhook.
-                </p>
-              </div>
-              <input
-                type="checkbox"
-                checked={slackAlerts}
-                onChange={(e) => setSlackAlerts(e.target.checked)}
-                className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-              />
-            </label>
-          </div>
-        </div>
-
-        {/* Save button */}
-        <div className="flex justify-end gap-3">
-          <button
-            type="button"
-            onClick={() => openOrgSetup('edit')}
-            className="px-4 py-2.5 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 text-xs font-semibold transition"
-          >
-            Open Full Org Wizard
-          </button>
+        <div className="flex justify-end">
           <button
             type="submit"
             id="btn-save-settings"
-            className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs transition-colors"
+            className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-xs transition-colors whitespace-nowrap shrink-0"
           >
             <Save className="w-3.5 h-3.5" />
-            <span>Save Workspace Settings</span>
+            <span>Save Settings</span>
           </button>
         </div>
       </form>
+
+      {/* Dataset & ML Model Management */}
+      <section className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
+        <div className="flex items-center justify-between gap-3 pb-3 border-b border-slate-100">
+          <div className="flex items-center gap-2">
+            <Database className="w-4 h-4 text-slate-700" />
+            <h2 className="text-sm font-bold text-slate-900">Dataset &amp; ML Model Management</h2>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCurrentTab('risk-center')}
+            className="text-xs font-semibold text-blue-600 hover:underline whitespace-nowrap shrink-0"
+          >
+            Open Risk Center
+          </button>
+        </div>
+
+        <div className="divide-y divide-slate-100">
+          {/* Customer Dataset Row */}
+          <div className="py-4 first:pt-1 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1 min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-semibold text-slate-900">Customer Dataset</span>
+                <span className="text-xs text-slate-400">·</span>
+                <span className="text-xs font-medium text-slate-600 tabular-nums">
+                  {customers.length > 0
+                    ? `${customers.length.toLocaleString()} accounts stored`
+                    : 'No dataset loaded'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500">
+                Delete the current dataset to clear all stored accounts, or add new customer records via CSV or manual entry.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={openOnboarding}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+              >
+                <UploadCloud className="w-3.5 h-3.5 text-blue-600" />
+                <span>Import CSV</span>
+              </button>
+
+              {!confirmDeleteDataset ? (
+                <button
+                  type="button"
+                  id="btn-settings-delete-dataset"
+                  disabled={customers.length === 0}
+                  onClick={() => setConfirmDeleteDataset(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 disabled:opacity-40 disabled:cursor-not-allowed text-rose-700 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete Dataset</span>
+                </button>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    id="btn-settings-confirm-delete-dataset"
+                    onClick={() => {
+                      deleteDataset();
+                      setConfirmDeleteDataset(false);
+                    }}
+                    className="px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Confirm Delete ({customers.length.toLocaleString()})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteDataset(false)}
+                    className="px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* ML Churn Prediction Model Row */}
+          <div className="py-4 last:pb-1 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1 min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <BrainCircuit className="w-4 h-4 text-blue-600 shrink-0" />
+                <span className="text-sm font-semibold text-slate-900">ML Churn Prediction Model</span>
+                <span className="text-xs text-slate-400">·</span>
+                {churnModel ? (
+                  <span className="text-xs font-medium text-slate-600 tabular-nums">
+                    {churnModel.version} · Accuracy {churnModel.metrics.accuracy}% · ROC-AUC{' '}
+                    {churnModel.metrics.rocAuc.toFixed(2)}
+                  </span>
+                ) : (
+                  <span className="text-xs font-semibold text-amber-700">
+                    Not trained (No active model)
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-500">
+                {churnModel
+                  ? `${churnModel.algorithm} (${churnModel.trainingSource}). Delete or retrain weights on your active dataset.`
+                  : customers.length >= 4
+                  ? 'No ML model is active. Train Logistic Regression directly on your customer dataset.'
+                  : 'Add or import at least 4 customer accounts to train the Logistic Regression model.'}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {churnModel === null ? (
+                <button
+                  type="button"
+                  id="btn-settings-train-model"
+                  disabled={customers.length < 4}
+                  onClick={retrainChurnModel}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Train Model ({customers.length}/4 min)</span>
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    id="btn-settings-retrain-model"
+                    disabled={customers.length < 4}
+                    onClick={() => {
+                      setConfirmDeleteModel(false);
+                      retrainChurnModel();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed text-slate-700 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retrain Model</span>
+                  </button>
+
+                  {!confirmDeleteModel ? (
+                    <button
+                      type="button"
+                      id="btn-settings-delete-model"
+                      onClick={() => setConfirmDeleteModel(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete ML Model</span>
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        id="btn-settings-confirm-delete-model"
+                        onClick={() => {
+                          deleteChurnModel();
+                          setConfirmDeleteModel(false);
+                        }}
+                        className="px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                      >
+                        Confirm Delete Model
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteModel(false)}
+                        className="px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
   );
 };

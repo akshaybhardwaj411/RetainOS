@@ -1,24 +1,30 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   Customer,
-  Campaign,
-  Experiment,
   IntegrationService,
   OrganizationSettings,
   ActionType,
+  RetentionActionRecord,
   UserProfile,
   OrganizationProfile,
   TeamMember,
+  RiskLevel,
 } from '../types/retention';
+import { DEFAULT_INTEGRATIONS_CATALOG } from '../data/integrationsCatalog';
+import { clearDatasetForOrg, loadDatasetForOrg, saveDatasetForOrg } from '../utils/datasetStorage';
 import {
-  INITIAL_CUSTOMERS,
-  INITIAL_CAMPAIGNS,
-  INITIAL_EXPERIMENTS,
-  INITIAL_INTEGRATIONS,
-  INITIAL_ORG_SETTINGS,
-  INITIAL_DEMO_USERS,
-  INITIAL_ORGANIZATIONS,
-} from '../data/mockData';
+  ChurnModelState,
+  extractFeaturesFromInputs,
+  predictChurnFromFeatures,
+  predictCustomerChurn,
+  trainChurnModelOnDataset,
+} from '../utils/churnModel';
+import { deriveRecommendedAction } from '../utils/recommendedAction';
+
+const CHURN_MODEL_STORAGE_KEY = 'retainai_churn_model_v1';
+const CHURN_MODEL_DELETED_MARKER = '__DELETED__';
+const USERS_STORAGE_KEY = 'retainai_registered_users_v1';
+const INTEGRATIONS_STORAGE_KEY = 'retainai_integrations_v1';
 
 export type NavigationTab =
   | 'action-center'
@@ -26,11 +32,113 @@ export type NavigationTab =
   | 'customer-360'
   | 'risk-center'
   | 'ai-actions'
-  | 'campaigns'
-  | 'experiments'
+  | 'action-execution'
   | 'impact'
   | 'integrations'
   | 'settings';
+
+export type RiskSubView = 'queue' | 'ml-model';
+export type Customer360SubTab = 'overview' | 'usage-risk' | 'support-timeline' | 'past-actions';
+export type ActiveModalType =
+  | 'none'
+  | 'onboarding'
+  | 'add-customer'
+  | 'execution'
+  | 'org-setup'
+  | 'auth';
+
+interface NavHistorySnapshot {
+  retainai: true;
+  tab: NavigationTab;
+  customerId: string;
+  riskSubView: RiskSubView;
+  customer360SubTab: Customer360SubTab;
+  modal: ActiveModalType;
+  orgSetupStage: 'org' | 'csv';
+  authMode: 'signin' | 'register' | 'forgot-password';
+}
+
+const VALID_TABS: NavigationTab[] = [
+  'action-center',
+  'customers',
+  'customer-360',
+  'risk-center',
+  'ai-actions',
+  'action-execution',
+  'impact',
+  'integrations',
+  'settings',
+];
+
+const TAB_DISPLAY_LABELS: Record<NavigationTab, string> = {
+  'action-center': 'Action Center',
+  customers: 'Customers',
+  'customer-360': 'Customer 360',
+  'risk-center': 'Risk Center',
+  'ai-actions': 'AI Next Best Action',
+  'action-execution': 'Action Execution',
+  impact: 'Impact Dashboard',
+  integrations: 'Integrations',
+  settings: 'Settings',
+};
+
+function buildHashFromSnapshot(snap: NavHistorySnapshot): string {
+  const params = new URLSearchParams();
+  params.set('view', snap.tab);
+  if (snap.customerId && (snap.tab === 'customer-360' || snap.tab === 'ai-actions' || snap.tab === 'action-execution')) {
+    params.set('customer', snap.customerId);
+  }
+  if (snap.tab === 'risk-center' && snap.riskSubView !== 'queue') {
+    params.set('sub', snap.riskSubView);
+  }
+  if (snap.tab === 'customer-360' && snap.customer360SubTab !== 'overview') {
+    params.set('sub', snap.customer360SubTab);
+  }
+  if (snap.modal !== 'none') {
+    params.set('modal', snap.modal);
+  }
+  return `#${params.toString()}`;
+}
+
+function parseInitialHash(): {
+  tab?: NavigationTab;
+  customerId?: string;
+  riskSubView?: RiskSubView;
+  customer360SubTab?: Customer360SubTab;
+} {
+  try {
+    const raw = window.location.hash.replace(/^#/, '');
+    if (!raw) return {};
+    const params = new URLSearchParams(raw);
+    const view = params.get('view') as NavigationTab | null;
+    const customer = params.get('customer') || undefined;
+    const sub = params.get('sub');
+    const result: {
+      tab?: NavigationTab;
+      customerId?: string;
+      riskSubView?: RiskSubView;
+      customer360SubTab?: Customer360SubTab;
+    } = {};
+    if (view && VALID_TABS.includes(view)) {
+      result.tab = view;
+    }
+    if (customer) {
+      result.customerId = customer;
+    }
+    if (view === 'risk-center' && (sub === 'queue' || sub === 'ml-model')) {
+      result.riskSubView = sub;
+    }
+    if (
+      view === 'customer-360' &&
+      (sub === 'overview' || sub === 'usage-risk' || sub === 'support-timeline' || sub === 'past-actions')
+    ) {
+      result.customer360SubTab = sub;
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
 
 export interface ToastAlert {
   id: string;
@@ -45,24 +153,100 @@ export interface ExecutionModalState {
   initialActionType: ActionType;
 }
 
+export interface NewCustomerInput {
+  name: string;
+  company: string;
+  contactEmail: string;
+  contactRole?: string;
+  industry: string;
+  planName: string;
+  arr: number;
+  daysInactive: number;
+  openTickets: number;
+  wauChangePercent?: number;
+  coreFeatureAdoptionPercent?: number;
+  licenseUtilizationPercent?: number;
+}
+
+const EMPTY_USER: UserProfile = {
+  id: '',
+  name: '',
+  email: '',
+  role: 'Customer Success Lead',
+  organizationId: '',
+  organizationName: '',
+};
+
+const FALLBACK_ORGANIZATION: OrganizationProfile = {
+  id: 'org-default',
+  name: 'Workspace',
+  slug: 'workspace',
+  domain: '',
+  industry: 'B2B SaaS & Cloud Infrastructure',
+  companySize: '50-200 employees',
+  retentionGoal: 'Reduce churn and protect recurring revenue',
+  targetNrrPercent: 115,
+  currency: '$',
+  timezone: 'UTC',
+  riskThresholdCritical: 80,
+  riskThresholdAtRisk: 50,
+  criticalRiskThreshold: 80,
+  atRiskThreshold: 50,
+  slaHoursCritical: 24,
+  autoAiAnalysis: true,
+  slackAlertsEnabled: false,
+  emailAlertsEnabled: false,
+  planTier: 'growth',
+  membersCount: 1,
+  createdAt: new Date().toISOString().split('T')[0],
+  monitoredTriggers: [],
+  connectedIntegrationsCount: 0,
+  teamMembers: [],
+};
+
 export interface RetentionContextType {
   currentTab: NavigationTab;
   setCurrentTab: (tab: NavigationTab) => void;
+  riskSubView: RiskSubView;
+  setRiskSubView: (sub: RiskSubView) => void;
+  customer360SubTab: Customer360SubTab;
+  setCustomer360SubTab: (sub: Customer360SubTab) => void;
+  orgSetupGateStage: 'org' | 'csv';
+  setOrgSetupGateStage: (stage: 'org' | 'csv') => void;
+  authGateMode: 'signin' | 'register' | 'forgot-password';
+  setAuthGateMode: (mode: 'signin' | 'register' | 'forgot-password') => void;
+  canGoBack: boolean;
+  previousTabLabel: string | null;
+  goBack: () => void;
   selectedCustomerId: string;
   setSelectedCustomerId: (id: string) => void;
   selectedCustomer: Customer | undefined;
   customers: Customer[];
-  campaigns: Campaign[];
-  experiments: Experiment[];
+  churnModel: ChurnModelState | null;
+  retrainChurnModel: () => void;
+  deleteChurnModel: () => void;
+  deleteDataset: () => void;
+  addCustomer: (input: NewCustomerInput) => Customer;
+  deleteCustomer: (customerId: string) => void;
+  isAddCustomerOpen: boolean;
+  openAddCustomer: () => void;
+  closeAddCustomer: () => void;
   integrations: IntegrationService[];
   toggleIntegration: (id: string) => void;
   orgSettings: OrganizationSettings;
   setOrgSettings: React.Dispatch<React.SetStateAction<OrganizationSettings>>;
   updateOrgSettings: (settings: Partial<OrganizationSettings>) => void;
-  
-  // Execution modal
+
+  // Step-by-step onboarding & flow state
+  hasCompletedOrgSetup: boolean;
+  setHasCompletedOrgSetup: (done: boolean) => void;
+  reopenOrgSetupFlow: () => void;
+  restartStepByStepFlow: () => void;
+
+  // Execution modal & dedicated step
   executionModal: ExecutionModalState;
   openExecutionModal: (customer: Customer, actionType?: ActionType) => void;
+  openExecutionStep: (customer: Customer, actionType?: ActionType) => void;
   closeExecutionModal: () => void;
   executeRetentionAction: (
     customerId: string,
@@ -74,26 +258,29 @@ export interface RetentionContextType {
       revenueSaved?: number;
     }
   ) => void;
+  updateActionOutcome: (
+    customerId: string,
+    actionId: string,
+    outcome: RetentionActionRecord['outcome']
+  ) => void;
 
   // Onboarding / Import
   isOnboardingOpen: boolean;
   openOnboarding: () => void;
   closeOnboarding: () => void;
-  importCustomers: (importedList: Customer[]) => void;
-  importCsvCustomers: (rows: any[]) => void;
+  importCustomers: (importedList: Customer[], replace?: boolean) => void;
+  importCsvCustomers: (rows: any[], replace?: boolean) => void;
 
   // Auth & User Management
   isAuthenticated: boolean;
   currentUser: UserProfile & { organization?: string };
-  demoUsers: UserProfile[];
   isAuthModalOpen: boolean;
-  authModalMode: 'signin' | 'register' | 'personas' | 'forgot-password';
-  openAuthModal: (mode?: 'signin' | 'register' | 'personas' | 'forgot-password') => void;
+  authModalMode: 'signin' | 'register' | 'forgot-password';
+  openAuthModal: (mode?: 'signin' | 'register' | 'forgot-password') => void;
   closeAuthModal: () => void;
   login: (email: string, password?: string) => boolean;
   register: (name: string, email: string, password?: string, companyName?: string) => void;
   logout: () => void;
-  switchDemoUser: (userId: string) => void;
   updateUserProfile: (updates: Partial<UserProfile>) => void;
 
   // Organization & Workspace Setup
@@ -104,19 +291,34 @@ export interface RetentionContextType {
   openOrgSetup: (mode?: 'create' | 'edit') => void;
   closeOrgSetup: () => void;
   switchOrganization: (orgId: string) => void;
-  saveOrganizationSetup: (setupData: Partial<OrganizationProfile>, andSwitch?: boolean) => void;
+  saveOrganizationSetup: (
+    setupData: Partial<OrganizationProfile>,
+    andSwitch?: boolean,
+    completeGate?: boolean
+  ) => void;
   inviteTeamMember: (member: { name: string; email: string; role: TeamMember['role'] }) => void;
   removeTeamMember: (memberId: string) => void;
 
   // Notifications
-  notifications: Array<{ id: string; customerId?: string; title: string; time: string; unread: boolean; level: 'critical' | 'warning' | 'info' }>;
+  notifications: Array<{
+    id: string;
+    customerId?: string;
+    title: string;
+    time: string;
+    unread: boolean;
+    level: 'critical' | 'warning' | 'info';
+  }>;
   markAllNotificationsRead: () => void;
   isNotificationsOpen: boolean;
   setIsNotificationsOpen: (open: boolean) => void;
 
   // Toasts
   toast: ToastAlert | null;
-  showToast: (title: string, message: string, type?: 'success' | 'info' | 'warning' | 'error') => void;
+  showToast: (
+    title: string,
+    message: string,
+    type?: 'success' | 'info' | 'warning' | 'error'
+  ) => void;
   clearToast: () => void;
 
   // Quick navigation helpers
@@ -127,34 +329,89 @@ export interface RetentionContextType {
 const RetentionContext = createContext<RetentionContextType | undefined>(undefined);
 
 export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [currentTab, setCurrentTab] = useState<NavigationTab>('action-center');
-  const [selectedCustomerId, setSelectedCustomerId] = useState<string>('cust-01');
-  const [customers, setCustomers] = useState<Customer[]>(INITIAL_CUSTOMERS);
-  const [campaigns, setCampaigns] = useState<Campaign[]>(INITIAL_CAMPAIGNS);
-  const [experiments] = useState<Experiment[]>(INITIAL_EXPERIMENTS);
-  const [integrations, setIntegrations] = useState<IntegrationService[]>(INITIAL_INTEGRATIONS);
-  // Organizations
+  const initialHash = useMemo(() => parseInitialHash(), []);
+
+  const [currentTab, setCurrentTabState] = useState<NavigationTab>(() => {
+    if (initialHash.tab) return initialHash.tab;
+    try {
+      const saved = localStorage.getItem('retainai_active_tab_v1');
+      if (saved === 'campaigns-experiments' || saved === 'campaigns' || saved === 'experiments') {
+        return 'action-center';
+      }
+      if (saved && VALID_TABS.includes(saved as NavigationTab)) return saved as NavigationTab;
+    } catch {
+      // ignore
+    }
+    return 'action-center';
+  });
+
+  const [riskSubView, setRiskSubViewState] = useState<RiskSubView>(
+    () => initialHash.riskSubView || 'queue'
+  );
+  const [customer360SubTab, setCustomer360SubTabState] = useState<Customer360SubTab>(
+    () => initialHash.customer360SubTab || 'overview'
+  );
+  const [orgSetupGateStage, setOrgSetupGateStageState] = useState<'org' | 'csv'>('org');
+  const [authGateMode, setAuthGateModeState] = useState<'signin' | 'register' | 'forgot-password'>('signin');
+
+  const [selectedCustomerId, setSelectedCustomerId] = useState<string>(
+    () => initialHash.customerId || ''
+  );
+  const [customers, setCustomers] = useState<Customer[]>([]);
+
+  const [churnModel, setChurnModel] = useState<ChurnModelState | null>(() => {
+    try {
+      const saved = localStorage.getItem(CHURN_MODEL_STORAGE_KEY);
+      if (!saved || saved === CHURN_MODEL_DELETED_MARKER) return null;
+      const parsed = JSON.parse(saved) as ChurnModelState;
+      if (parsed && parsed.trainingSource === 'Trained on Workspace Dataset') {
+        return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  });
+
+  const [integrations, setIntegrations] = useState<IntegrationService[]>(() => {
+    try {
+      const saved = localStorage.getItem(INTEGRATIONS_STORAGE_KEY);
+      if (saved) return JSON.parse(saved) as IntegrationService[];
+    } catch {
+      // ignore
+    }
+    return DEFAULT_INTEGRATIONS_CATALOG;
+  });
+
   const [organizations, setOrganizations] = useState<OrganizationProfile[]>(() => {
     try {
       const saved = localStorage.getItem('retention_orgs');
-      if (saved) return JSON.parse(saved);
-    } catch (e) {
+      if (saved) {
+        const parsed = JSON.parse(saved) as OrganizationProfile[];
+        if (Array.isArray(parsed)) {
+          return parsed.filter((o) => o.id !== 'org-acme' && o.id !== 'org-nova' && o.id !== 'org-datapulse');
+        }
+      }
+    } catch {
       // ignore
     }
-    return INITIAL_ORGANIZATIONS;
+    return [];
   });
 
   const [currentOrgId, setCurrentOrgId] = useState<string>(() => {
     try {
       const saved = localStorage.getItem('retention_active_org_id');
-      if (saved) return saved;
-    } catch (e) {
+      if (saved && saved !== 'org-acme' && saved !== 'org-nova' && saved !== 'org-datapulse') {
+        return saved;
+      }
+    } catch {
       // ignore
     }
-    return 'org-acme';
+    return '';
   });
 
-  const currentOrganization = organizations.find((o) => o.id === currentOrgId) || organizations[0];
+  const currentOrganization =
+    organizations.find((o) => o.id === currentOrgId) || organizations[0] || FALLBACK_ORGANIZATION;
 
   const [orgSettings, setOrgSettings] = useState<OrganizationSettings>(() => ({
     name: currentOrganization.name,
@@ -172,7 +429,6 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     currency: currentOrganization.currency,
   }));
 
-  // Sync orgSettings when current organization changes
   useEffect(() => {
     setOrgSettings({
       name: currentOrganization.name,
@@ -189,63 +445,162 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       emailAlertsEnabled: currentOrganization.emailAlertsEnabled,
       currency: currentOrganization.currency,
     });
-    try {
-      localStorage.setItem('retention_active_org_id', currentOrganization.id);
-    } catch (e) {
-      // ignore
+    if (currentOrganization.id && currentOrganization.id !== 'org-default') {
+      try {
+        localStorage.setItem('retention_active_org_id', currentOrganization.id);
+      } catch {
+        // ignore
+      }
     }
   }, [currentOrganization]);
 
-  // Save organizations to local storage
   useEffect(() => {
     try {
       localStorage.setItem('retention_orgs', JSON.stringify(organizations));
-    } catch (e) {
+    } catch {
       // ignore
     }
   }, [organizations]);
 
-  // Auth State
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
+  useEffect(() => {
     try {
-      const saved = localStorage.getItem('retention_auth_status');
-      if (saved !== null) return saved === 'true';
-    } catch (e) {
+      localStorage.setItem(INTEGRATIONS_STORAGE_KEY, JSON.stringify(integrations));
+    } catch {
       // ignore
     }
-    return true;
-  });
+  }, [integrations]);
 
-  const [demoUsers, setDemoUsers] = useState<UserProfile[]>(INITIAL_DEMO_USERS);
+  const [registeredUsers, setRegisteredUsers] = useState<UserProfile[]>(() => {
+    try {
+      const saved = localStorage.getItem(USERS_STORAGE_KEY);
+      if (saved) return JSON.parse(saved) as UserProfile[];
+    } catch {
+      // ignore
+    }
+    return [];
+  });
 
   const [currentUser, setCurrentUser] = useState<UserProfile & { organization?: string }>(() => {
     try {
       const saved = localStorage.getItem('retention_current_user');
       if (saved) {
-        const parsed = JSON.parse(saved);
-        return { ...parsed, organization: parsed.organizationName };
+        const parsed = JSON.parse(saved) as UserProfile;
+        if (parsed && parsed.email && parsed.id && !parsed.id.startsWith('user-elena')) {
+          return { ...parsed, organization: parsed.organizationName };
+        }
       }
-    } catch (e) {
+    } catch {
       // ignore
     }
-    const defaultUser = INITIAL_DEMO_USERS[0];
-    return { ...defaultUser, organization: defaultUser.organizationName };
+    return { ...EMPTY_USER, organization: '' };
+  });
+
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('retainai_step_auth_v2');
+      const savedUser = localStorage.getItem('retention_current_user');
+      if (saved === 'true' && savedUser) {
+        const parsed = JSON.parse(savedUser) as UserProfile;
+        return Boolean(parsed && parsed.email && !parsed.id?.startsWith('user-elena'));
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  });
+
+  const [hasCompletedOrgSetup, setHasCompletedOrgSetup] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('retainai_step_org_setup_v2');
+      if (saved !== null) return saved === 'true';
+    } catch {
+      // ignore
+    }
+    return false;
   });
 
   useEffect(() => {
     try {
-      localStorage.setItem('retention_auth_status', String(isAuthenticated));
+      localStorage.setItem('retainai_step_auth_v2', String(isAuthenticated));
+      localStorage.setItem('retainai_step_org_setup_v2', String(hasCompletedOrgSetup));
       localStorage.setItem('retention_current_user', JSON.stringify(currentUser));
-    } catch (e) {
+      localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(registeredUsers));
+      localStorage.setItem('retainai_active_tab_v1', currentTab);
+      if (churnModel === null) {
+        localStorage.setItem(CHURN_MODEL_STORAGE_KEY, CHURN_MODEL_DELETED_MARKER);
+      } else {
+        localStorage.setItem(CHURN_MODEL_STORAGE_KEY, JSON.stringify(churnModel));
+      }
+    } catch {
       // ignore
     }
-  }, [isAuthenticated, currentUser]);
+  }, [isAuthenticated, hasCompletedOrgSetup, currentUser, registeredUsers, currentTab, churnModel]);
+
+  // Hydrate persisted dataset for active organization on mount or org switch
+  useEffect(() => {
+    let active = true;
+    const orgIdToLoad = currentOrgId || currentOrganization.id;
+    if (!orgIdToLoad || orgIdToLoad === 'org-default') {
+      setCustomers([]);
+      setSelectedCustomerId('');
+      return () => {
+        active = false;
+      };
+    }
+
+    loadDatasetForOrg(orgIdToLoad).then((savedDataset) => {
+      if (!active) return;
+      if (savedDataset && savedDataset.length > 0) {
+        const currency = currentOrganization.currency || '$';
+        const criticalCutoff = currentOrganization.riskThresholdCritical || 80;
+        const atRiskCutoff = currentOrganization.riskThresholdAtRisk || 50;
+        const enriched = savedDataset.map((c) => {
+          const pred = predictCustomerChurn(c, churnModel, criticalCutoff, atRiskCutoff);
+          const topDriver = pred.contributions.find(
+            (item) => item.direction === 'increases-risk'
+          )?.key;
+          const openTickets =
+            c.supportTickets?.filter((t) => t.status !== 'resolved').length ?? 0;
+          return {
+            ...c,
+            recommendedAction: deriveRecommendedAction({
+              name: c.name,
+              company: c.company,
+              planName: c.subscription?.planName || 'Growth',
+              arr: c.customerValue,
+              currency,
+              daysInactive: c.usage?.daysInactive ?? 0,
+              openTickets,
+              wauChangePercent: c.usage?.wauChangePercent ?? 0,
+              coreFeatureAdoptionPercent: c.usage?.coreFeatureAdoptionPercent ?? 60,
+              licenseUtilizationPercent: c.usage?.licenseUtilizationPercent ?? 65,
+              churnProbability: c.churnProbability,
+              riskLevel: c.riskLevel,
+              topDriver,
+            }),
+          };
+        });
+        setCustomers(enriched);
+        setSelectedCustomerId((prev) =>
+          enriched.some((c) => c.id === prev) ? prev : enriched[0].id
+        );
+      } else {
+        setCustomers([]);
+        setSelectedCustomerId('');
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [currentOrgId, currentOrganization.id]);
 
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
-  const [authModalMode, setAuthModalMode] = useState<'signin' | 'register' | 'personas' | 'forgot-password'>('signin');
+  const [authModalMode, setAuthModalMode] = useState<'signin' | 'register' | 'forgot-password'>('signin');
 
   const [isOrgSetupOpen, setIsOrgSetupOpen] = useState(false);
   const [orgSetupMode, setOrgSetupMode] = useState<'create' | 'edit'>('create');
+
+  const [isAddCustomerOpen, setIsAddCustomerOpen] = useState(false);
 
   const [executionModal, setExecutionModal] = useState<ExecutionModalState>({
     isOpen: false,
@@ -254,117 +609,253 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   });
 
   const [isOnboardingOpen, setIsOnboardingOpen] = useState(false);
-
   const [toast, setToast] = useState<ToastAlert | null>(null);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
-  const [notifications, setNotifications] = useState([
-    {
-      id: 'notif-1',
-      customerId: 'cust-01',
-      title: 'Critical Churn Alert: Rahul Sharma (Acme Retail) reached 92% risk',
-      time: '18m ago',
-      unread: true,
-      level: 'critical' as const,
-    },
-    {
-      id: 'notif-2',
-      customerId: 'cust-02',
-      title: 'Champion departure flagged for HyperScale Logistics ($78k ARR)',
-      time: '1h ago',
-      unread: true,
-      level: 'critical' as const,
-    },
-    {
-      id: 'notif-3',
-      customerId: 'cust-03',
-      title: 'Secondary add-on charge failure for FinVertex Capital',
-      time: '3h ago',
-      unread: false,
-      level: 'warning' as const,
-    },
-  ]);
+  const [readNotificationIds, setReadNotificationIds] = useState<string[]>([]);
 
-  const showToast = (title: string, message: string, type: 'success' | 'info' | 'warning' | 'error' = 'success') => {
+  // Unified Browser History & In-App Back Stack
+  const [navBackStack, setNavBackStack] = useState<NavHistorySnapshot[]>([]);
+
+  const getCurrentActiveModal = (): ActiveModalType => {
+    if (isOnboardingOpen) return 'onboarding';
+    if (isAddCustomerOpen) return 'add-customer';
+    if (executionModal.isOpen) return 'execution';
+    if (isOrgSetupOpen) return 'org-setup';
+    if (isAuthModalOpen) return 'auth';
+    return 'none';
+  };
+
+  const currentSnapshotRef = useRef<NavHistorySnapshot>({
+    retainai: true,
+    tab: currentTab,
+    customerId: selectedCustomerId,
+    riskSubView,
+    customer360SubTab,
+    modal: 'none',
+    orgSetupStage: orgSetupGateStage,
+    authMode: authGateMode,
+  });
+
+  currentSnapshotRef.current = {
+    retainai: true,
+    tab: currentTab,
+    customerId: selectedCustomerId,
+    riskSubView,
+    customer360SubTab,
+    modal: getCurrentActiveModal(),
+    orgSetupStage: orgSetupGateStage,
+    authMode: authGateMode,
+  };
+
+  const lastPushedRef = useRef<NavHistorySnapshot>(currentSnapshotRef.current);
+
+  const snapshotsEqual = (a: NavHistorySnapshot, b: NavHistorySnapshot) =>
+    a.tab === b.tab &&
+    a.customerId === b.customerId &&
+    a.riskSubView === b.riskSubView &&
+    a.customer360SubTab === b.customer360SubTab &&
+    a.modal === b.modal &&
+    a.orgSetupStage === b.orgSetupStage &&
+    a.authMode === b.authMode;
+
+  const pushHistorySnapshot = useCallback((partial: Partial<NavHistorySnapshot>) => {
+    const prev = currentSnapshotRef.current;
+    const next: NavHistorySnapshot = {
+      ...prev,
+      ...partial,
+      retainai: true,
+    };
+    if (snapshotsEqual(prev, next) && snapshotsEqual(lastPushedRef.current, next)) {
+      return;
+    }
+    try {
+      window.history.pushState(next, '', buildHashFromSnapshot(next));
+    } catch {
+      // ignore if history API restricted
+    }
+    lastPushedRef.current = next;
+    currentSnapshotRef.current = next;
+    if (
+      next.modal === 'none' &&
+      (prev.tab !== next.tab ||
+        prev.customerId !== next.customerId ||
+        prev.riskSubView !== next.riskSubView ||
+        prev.customer360SubTab !== next.customer360SubTab ||
+        prev.orgSetupStage !== next.orgSetupStage ||
+        prev.authMode !== next.authMode)
+    ) {
+      setNavBackStack((stack) => [...stack.slice(-29), { ...prev, modal: 'none' }]);
+    }
+  }, []);
+
+  const replaceHistorySnapshot = useCallback((partial: Partial<NavHistorySnapshot>) => {
+    const next: NavHistorySnapshot = {
+      ...currentSnapshotRef.current,
+      ...partial,
+      retainai: true,
+    };
+    try {
+      window.history.replaceState(next, '', buildHashFromSnapshot(next));
+    } catch {
+      // ignore
+    }
+    lastPushedRef.current = next;
+    currentSnapshotRef.current = next;
+  }, []);
+
+  useEffect(() => {
+    const initialSnap = currentSnapshotRef.current;
+    try {
+      window.history.replaceState(initialSnap, '', buildHashFromSnapshot(initialSnap));
+    } catch {
+      // ignore
+    }
+    lastPushedRef.current = initialSnap;
+
+    const handlePopState = (event: PopStateEvent) => {
+      const state = event.state as NavHistorySnapshot | null;
+      if (!state || !state.retainai) {
+        return;
+      }
+
+      setCurrentTabState(state.tab || 'action-center');
+      if (state.customerId) {
+        setSelectedCustomerId(state.customerId);
+      }
+      setRiskSubViewState(state.riskSubView || 'queue');
+      setCustomer360SubTabState(state.customer360SubTab || 'overview');
+      setOrgSetupGateStageState(state.orgSetupStage || 'org');
+      setAuthGateModeState(state.authMode || 'signin');
+
+      setIsOnboardingOpen(state.modal === 'onboarding');
+      setIsAddCustomerOpen(state.modal === 'add-customer');
+      setIsOrgSetupOpen(state.modal === 'org-setup');
+      setIsAuthModalOpen(state.modal === 'auth');
+      if (state.modal !== 'execution') {
+        setExecutionModal((prev) => (prev.isOpen ? { ...prev, isOpen: false } : prev));
+      }
+      setIsNotificationsOpen(false);
+
+      const wasModalOpen = currentSnapshotRef.current.modal !== 'none';
+      lastPushedRef.current = state;
+      currentSnapshotRef.current = state;
+      if (!wasModalOpen) {
+        setNavBackStack((stack) => (stack.length > 0 ? stack.slice(0, -1) : stack));
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const setCurrentTab = useCallback(
+    (tab: NavigationTab) => {
+      pushHistorySnapshot({
+        tab,
+        modal: 'none',
+        ...(tab === 'customer-360' ? {} : { customer360SubTab: 'overview' }),
+      });
+      setCurrentTabState(tab);
+      setIsNotificationsOpen(false);
+    },
+    [pushHistorySnapshot]
+  );
+
+  const setRiskSubView = useCallback(
+    (sub: RiskSubView) => {
+      pushHistorySnapshot({ tab: 'risk-center', riskSubView: sub, modal: 'none' });
+      setRiskSubViewState(sub);
+    },
+    [pushHistorySnapshot]
+  );
+
+  const setCustomer360SubTab = useCallback(
+    (sub: Customer360SubTab) => {
+      pushHistorySnapshot({ tab: 'customer-360', customer360SubTab: sub, modal: 'none' });
+      setCustomer360SubTabState(sub);
+    },
+    [pushHistorySnapshot]
+  );
+
+  const setOrgSetupGateStage = useCallback(
+    (stage: 'org' | 'csv') => {
+      pushHistorySnapshot({ orgSetupStage: stage, modal: 'none' });
+      setOrgSetupGateStageState(stage);
+    },
+    [pushHistorySnapshot]
+  );
+
+  const setAuthGateMode = useCallback(
+    (mode: 'signin' | 'register' | 'forgot-password') => {
+      pushHistorySnapshot({ authMode: mode, modal: 'none' });
+      setAuthGateModeState(mode);
+    },
+    [pushHistorySnapshot]
+  );
+
+  const goBack = useCallback(() => {
+    if (navBackStack.length > 0) {
+      const target = navBackStack[navBackStack.length - 1];
+      if (window.history.state?.retainai) {
+        window.history.back();
+        return;
+      }
+      setCurrentTabState(target.tab);
+      if (target.customerId) setSelectedCustomerId(target.customerId);
+      setRiskSubViewState(target.riskSubView);
+      setCustomer360SubTabState(target.customer360SubTab);
+      setOrgSetupGateStageState(target.orgSetupStage);
+      setAuthGateModeState(target.authMode);
+      setNavBackStack((stack) => stack.slice(0, -1));
+      return;
+    }
+    if (currentTab === 'customer-360') {
+      setCurrentTab('customers');
+    } else if (currentTab !== 'action-center') {
+      setCurrentTab('action-center');
+    }
+  }, [navBackStack, currentTab, setCurrentTab]);
+
+  const canGoBack = navBackStack.length > 0 || currentTab === 'customer-360';
+  const previousTabLabel = useMemo(() => {
+    if (navBackStack.length > 0) {
+      const prev = navBackStack[navBackStack.length - 1];
+      if (prev.tab === 'risk-center' && prev.riskSubView === 'ml-model') {
+        return 'ML Churn Model';
+      }
+      return TAB_DISPLAY_LABELS[prev.tab] || 'Previous';
+    }
+    if (currentTab === 'customer-360') return 'Customers';
+    return null;
+  }, [navBackStack, currentTab]);
+
+  const notifications = useMemo(() => {
+    return customers
+      .filter((c) => c.riskLevel === 'critical' || c.riskLevel === 'at-risk')
+      .sort((a, b) => b.churnProbability - a.churnProbability)
+      .slice(0, 6)
+      .map((c) => {
+        const id = `notif-${c.id}`;
+        return {
+          id,
+          customerId: c.id,
+          title: `${c.riskLevel === 'critical' ? 'Critical' : 'At-Risk'} Alert: ${c.name} (${c.company}) at ${c.churnProbability}% churn risk`,
+          time: c.lastActivityDate || 'Active',
+          unread: !readNotificationIds.includes(id),
+          level: (c.riskLevel === 'critical' ? 'critical' : 'warning') as 'critical' | 'warning',
+        };
+      });
+  }, [customers, readNotificationIds]);
+
+  const showToast = (
+    title: string,
+    message: string,
+    type: 'success' | 'info' | 'warning' | 'error' = 'success'
+  ) => {
     setToast({ id: Date.now().toString(), title, message, type });
   };
 
   const clearToast = () => setToast(null);
-
-  // Load customer records from the production PostgreSQL API.
-  // On a brand-new database, seed it once with the existing demo dataset.
-  useEffect(() => {
-    let cancelled = false;
-
-    const loadCustomers = async () => {
-      try {
-        const response = await fetch('/api/customers');
-        if (!response.ok) {
-          throw new Error(`Customer API returned ${response.status}`);
-        }
-
-        const result = await response.json();
-        let records: Customer[] = Array.isArray(result.customers) ? result.customers : [];
-
-        if (records.length === 0) {
-          const seeded: Customer[] = [];
-          for (const customer of INITIAL_CUSTOMERS) {
-            const seedResponse = await fetch('/api/customers', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ customer }),
-            });
-            if (!seedResponse.ok && seedResponse.status !== 409) {
-              throw new Error(`Could not save initial customer (${seedResponse.status})`);
-            }
-            seeded.push(customer);
-          }
-          records = seeded;
-        }
-
-        if (!cancelled) {
-          setCustomers(records);
-        }
-      } catch (error) {
-        console.error('Customer database load failed:', error);
-        if (!cancelled) {
-          showToast(
-            'Database Sync Failed',
-            'Could not load customers from the database. Check the server connection and try refreshing.',
-            'error'
-          );
-        }
-      }
-    };
-
-    loadCustomers();
-    return () => { cancelled = true; };
-  }, []);
-
-  const saveCustomerToDatabase = async (customer: Customer) => {
-    const response = await fetch(`/api/customers/${encodeURIComponent(customer.id)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ customer }),
-    });
-    if (!response.ok) {
-      const result = await response.json().catch(() => ({}));
-      throw new Error(result.message || `Customer save failed (${response.status})`);
-    }
-    return response.json();
-  };
-
-  const createCustomerInDatabase = async (customer: Customer) => {
-    const response = await fetch('/api/customers', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ customer }),
-    });
-    if (!response.ok) {
-      const result = await response.json().catch(() => ({}));
-      throw new Error(result.message || `Customer create failed (${response.status})`);
-    }
-    return response.json();
-  };
 
   useEffect(() => {
     if (toast) {
@@ -378,11 +869,29 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const selectedCustomer = customers.find((c) => c.id === selectedCustomerId) || customers[0];
 
   const openExecutionModal = (customer: Customer, actionType?: ActionType) => {
+    setSelectedCustomerId(customer.id);
     setExecutionModal({
       isOpen: true,
       customer,
       initialActionType: actionType || customer.recommendedAction.type,
     });
+    pushHistorySnapshot({ customerId: customer.id, modal: 'execution' });
+  };
+
+  const openExecutionStep = (customer: Customer, actionType?: ActionType) => {
+    setSelectedCustomerId(customer.id);
+    setExecutionModal({
+      isOpen: false,
+      customer,
+      initialActionType: actionType || customer.recommendedAction.type,
+    });
+    pushHistorySnapshot({
+      tab: 'action-execution',
+      customerId: customer.id,
+      modal: 'none',
+    });
+    setCurrentTabState('action-execution');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const closeExecutionModal = () => {
@@ -391,9 +900,12 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       customer: null,
       initialActionType: 'personal-outreach',
     });
+    if (window.history.state?.modal === 'execution') {
+      window.history.back();
+    }
   };
 
-  const executeRetentionAction = async (
+  const executeRetentionAction = (
     customerId: string,
     action: {
       actionType: ActionType;
@@ -403,84 +915,436 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       revenueSaved?: number;
     }
   ) => {
-    const existingCustomer = customers.find((customer) => customer.id === customerId);
-    if (!existingCustomer) {
-      showToast('Customer Not Found', 'The selected customer could not be found.', 'error');
+    const actorName = currentUser.name || 'Account Owner';
+    setCustomers((prev) => {
+      const nextList: Customer[] = prev.map((c) => {
+        if (c.id !== customerId) return c;
+
+        const newPastAction = {
+          id: `act-${Date.now()}`,
+          actionType: action.actionType,
+          title: action.title,
+          date: 'Just now',
+          executedBy: actorName,
+          outcome: action.outcome,
+          notes: action.notes,
+          revenueImpact: action.revenueSaved,
+        };
+
+        const updatedRisk = Math.max(15, c.churnProbability - 35);
+        const criticalCutoff = orgSettings.riskThresholdCritical || 80;
+        const atRiskCutoff = orgSettings.riskThresholdAtRisk || 50;
+        const updatedRiskLevel: RiskLevel =
+          updatedRisk >= criticalCutoff
+            ? 'critical'
+            : updatedRisk >= atRiskCutoff
+            ? 'at-risk'
+            : updatedRisk >= 30
+            ? 'monitor'
+            : 'healthy';
+
+        const newTimelineEvent = {
+          id: `tl-${Date.now()}`,
+          date: 'Today',
+          type: 'action-taken' as const,
+          title: `Intervention Executed: ${action.title}`,
+          description: `${action.notes} (Executed by ${actorName})`,
+          author: actorName,
+        };
+
+        const nextRecommendedAction = deriveRecommendedAction({
+          name: c.name,
+          company: c.company,
+          planName: c.subscription?.planName || 'Growth',
+          arr: c.customerValue,
+          currency: orgSettings.currency || '$',
+          daysInactive: c.usage?.daysInactive ?? 0,
+          openTickets: c.supportTickets?.filter((t) => t.status !== 'resolved').length ?? 0,
+          wauChangePercent: c.usage?.wauChangePercent ?? 0,
+          coreFeatureAdoptionPercent: c.usage?.coreFeatureAdoptionPercent ?? 60,
+          licenseUtilizationPercent: c.usage?.licenseUtilizationPercent ?? 65,
+          churnProbability: updatedRisk,
+          riskLevel: updatedRiskLevel,
+        });
+
+        return {
+          ...c,
+          churnProbability: updatedRisk,
+          riskLevel: updatedRiskLevel,
+          revenueAtRisk:
+            updatedRiskLevel === 'healthy' ? 0 : Math.round(c.customerValue * (updatedRisk / 100)),
+          recommendedAction: nextRecommendedAction,
+          pastActions: [newPastAction, ...c.pastActions],
+          timeline: [newTimelineEvent, ...c.timeline],
+        };
+      });
+      void saveDatasetForOrg(currentOrganization.id, nextList);
+      return nextList;
+    });
+
+    setExecutionModal({
+      isOpen: false,
+      customer: null,
+      initialActionType: 'personal-outreach',
+    });
+    replaceHistorySnapshot({ modal: 'none' });
+    showToast(
+      'Intervention Logged',
+      `Retention action executed for ${executionModal.customer?.company || 'customer'}. Customer risk profile updated.`,
+      'success'
+    );
+  };
+
+  const updateActionOutcome = (
+    customerId: string,
+    actionId: string,
+    outcome: RetentionActionRecord['outcome']
+  ) => {
+    setCustomers((prev) => {
+      const nextList: Customer[] = prev.map((c) => {
+        if (c.id !== customerId) return c;
+        const updatedActions = c.pastActions.map((act) => {
+          if (act.id !== actionId) return act;
+          return {
+            ...act,
+            outcome,
+            revenueImpact:
+              outcome === 'saved'
+                ? act.revenueImpact && act.revenueImpact > 0
+                  ? act.revenueImpact
+                  : c.customerValue
+                : outcome === 'churned'
+                ? 0
+                : act.revenueImpact,
+          };
+        });
+
+        const nextProb =
+          outcome === 'saved'
+            ? Math.min(c.churnProbability, 18)
+            : outcome === 'churned'
+            ? Math.max(c.churnProbability, 92)
+            : c.churnProbability;
+        const nextLevel: Customer['riskLevel'] =
+          outcome === 'saved' ? 'healthy' : outcome === 'churned' ? 'critical' : c.riskLevel;
+
+        return {
+          ...c,
+          churnProbability: nextProb,
+          riskLevel: nextLevel,
+          revenueAtRisk: nextLevel === 'healthy' ? 0 : Math.round(c.customerValue * (nextProb / 100)),
+          pastActions: updatedActions,
+        };
+      });
+      void saveDatasetForOrg(currentOrganization.id, nextList);
+      return nextList;
+    });
+    showToast('Outcome Updated', `Action marked as ${outcome}. Impact metrics refreshed.`, 'success');
+  };
+
+  const retrainChurnModel = () => {
+    if (customers.length < 4) {
+      showToast(
+        'Dataset Too Small',
+        'At least 4 customer accounts are required to train the Logistic Regression model.',
+        'warning'
+      );
       return;
     }
 
+    const criticalCutoff = orgSettings.riskThresholdCritical || 80;
+    const atRiskCutoff = orgSettings.riskThresholdAtRisk || 50;
+    const trained = trainChurnModelOnDataset(customers, atRiskCutoff);
+    if (!trained) return;
+
+    setChurnModel(trained);
+
+    setCustomers((prev) => {
+      const currency = orgSettings.currency || '$';
+      const rescored: Customer[] = prev.map((c) => {
+        const prediction = predictCustomerChurn(c, trained, criticalCutoff, atRiskCutoff);
+        const topDriver = prediction.contributions.find(
+          (item) => item.direction === 'increases-risk'
+        )?.key;
+        const openTickets =
+          c.supportTickets?.filter((t) => t.status !== 'resolved').length ?? 0;
+        const updatedAction = deriveRecommendedAction({
+          name: c.name,
+          company: c.company,
+          planName: c.subscription?.planName || 'Growth',
+          arr: c.customerValue,
+          currency,
+          daysInactive: c.usage?.daysInactive ?? 0,
+          openTickets,
+          wauChangePercent: c.usage?.wauChangePercent ?? 0,
+          coreFeatureAdoptionPercent: c.usage?.coreFeatureAdoptionPercent ?? 60,
+          licenseUtilizationPercent: c.usage?.licenseUtilizationPercent ?? 65,
+          churnProbability: prediction.probability,
+          riskLevel: prediction.riskLevel,
+          topDriver,
+        });
+        return {
+          ...c,
+          churnProbability: prediction.probability,
+          riskLevel: prediction.riskLevel,
+          revenueAtRisk:
+            prediction.riskLevel === 'healthy'
+              ? 0
+              : Math.round(c.customerValue * (prediction.probability / 100)),
+          recommendedAction: updatedAction,
+        };
+      });
+      void saveDatasetForOrg(currentOrganization.id, rescored);
+      return rescored;
+    });
+
+    showToast(
+      'ML Model Trained',
+      `Logistic Regression trained on ${trained.metrics.sampleCount.toLocaleString()} accounts (Accuracy: ${trained.metrics.accuracy}%, AUC: ${trained.metrics.rocAuc}).`,
+      'success'
+    );
+  };
+
+  const deleteChurnModel = () => {
+    setChurnModel(null);
+    showToast(
+      'ML Model Deleted',
+      'Trained churn prediction model removed. You can retrain a new model on your dataset anytime.',
+      'info'
+    );
+  };
+
+  const deleteDataset = () => {
+    void clearDatasetForOrg(currentOrganization.id);
+    setCustomers([]);
+    setSelectedCustomerId('');
+    setChurnModel(null);
+    showToast(
+      'Dataset Deleted',
+      'All customer records have been cleared from this workspace.',
+      'info'
+    );
+  };
+
+  const addCustomer = (input: NewCustomerInput): Customer => {
+    const criticalCutoff = orgSettings.riskThresholdCritical || 80;
+    const atRiskCutoff = orgSettings.riskThresholdAtRisk || 50;
+    const wauChangePercent =
+      input.wauChangePercent ??
+      (input.daysInactive > 14 ? -Math.min(72, Math.round(input.daysInactive * 1.4)) : 6);
+    const coreFeatureAdoptionPercent =
+      input.coreFeatureAdoptionPercent ?? Math.max(18, 88 - input.daysInactive);
+    const licenseUtilizationPercent =
+      input.licenseUtilizationPercent ?? Math.max(22, 90 - input.daysInactive);
+
+    const features = extractFeaturesFromInputs({
+      daysInactive: input.daysInactive,
+      openTickets: input.openTickets,
+      wauChangePercent,
+      coreFeatureAdoptionPercent,
+      licenseUtilizationPercent,
+      arr: input.arr,
+    });
+    const prediction = predictChurnFromFeatures(features, churnModel, criticalCutoff, atRiskCutoff);
+    const score = prediction.probability;
+    const riskLevel = prediction.riskLevel;
+
+    const drivers = prediction.contributions
+      .filter((c) => c.direction === 'increases-risk')
+      .slice(0, 2)
+      .map((c) => `${c.label}: ${c.rawValue} (+${c.impactPercent}% weight)`);
+
+    const reasons: string[] = [];
+    if (input.daysInactive >= 14) {
+      reasons.push(`Inactive for ${input.daysInactive} days across core workflows`);
+    }
+    if (input.openTickets > 0) {
+      reasons.push(`${input.openTickets} open support ticket${input.openTickets > 1 ? 's' : ''}`);
+    }
+    if (reasons.length === 0 && drivers.length > 0 && score >= atRiskCutoff) {
+      reasons.push(...drivers);
+    }
+    if (reasons.length === 0) {
+      reasons.push(
+        score >= atRiskCutoff
+          ? 'Elevated churn risk signal detected from behavioral metrics'
+          : 'Steady usage and healthy account engagement'
+      );
+    }
+
+    const topDriver = prediction.contributions.find(
+      (c) => c.direction === 'increases-risk'
+    )?.key;
+
+    const recommendedAction = deriveRecommendedAction({
+      name: input.name.trim(),
+      company: input.company.trim(),
+      planName: input.planName || 'Growth',
+      arr: input.arr,
+      currency: orgSettings.currency || '$',
+      daysInactive: input.daysInactive,
+      openTickets: input.openTickets,
+      wauChangePercent,
+      coreFeatureAdoptionPercent,
+      licenseUtilizationPercent,
+      churnProbability: score,
+      riskLevel,
+      topDriver,
+    });
+
+    const initials =
+      input.name
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 2)
+        .map((s) => s[0].toUpperCase())
+        .join('') || 'CU';
+
     const now = Date.now();
-    const newPastAction = {
-      id: `act-${now}`,
-      actionType: action.actionType,
-      title: action.title,
-      date: 'Just now',
-      executedBy: currentUser.name,
-      outcome: action.outcome,
-      notes: action.notes,
-      revenueImpact: action.revenueSaved,
-    };
-    const updatedRisk = Math.max(15, existingCustomer.churnProbability - 35);
-    const updatedRiskLevel = updatedRisk < 30 ? 'healthy' : updatedRisk < 60 ? 'monitor' : 'at-risk';
-    const newTimelineEvent = {
-      id: `tl-${now}`,
-      date: 'Today',
-      type: 'action-taken' as const,
-      title: `Intervention Executed: ${action.title}`,
-      description: `${action.notes} (Executed by ${currentUser.name})`,
-      author: currentUser.name,
-    };
-    const updatedCustomer: Customer = {
-      ...existingCustomer,
-      churnProbability: updatedRisk,
-      riskLevel: updatedRiskLevel,
-      pastActions: [newPastAction, ...existingCustomer.pastActions],
-      timeline: [newTimelineEvent, ...existingCustomer.timeline],
+    const nextYear = new Date();
+    nextYear.setFullYear(nextYear.getFullYear() + 1);
+
+    const newCustomer: Customer = {
+      id: `cust-${now}`,
+      name: input.name.trim(),
+      company: input.company.trim(),
+      logoText: initials,
+      contactEmail: input.contactEmail.trim(),
+      contactRole: input.contactRole?.trim() || 'Primary Contact',
+      industry: input.industry || 'B2B SaaS',
+      companySize: '50-200 employees',
+      riskLevel,
+      churnProbability: score,
+      customerValue: input.arr,
+      revenueAtRisk: riskLevel === 'healthy' ? 0 : Math.round(input.arr * (score / 100)),
+      lastActivityDate: input.daysInactive === 0 ? 'Today' : `${input.daysInactive} days ago`,
+      primaryRiskReasons: reasons,
+      aiSummary: `${input.company} scored ${score}% churn risk with ${input.daysInactive} days inactive and ${input.openTickets} open tickets.`,
+      recommendedAction,
+      usage: {
+        weeklyActiveUsers: Math.max(2, 24 - Math.floor(input.daysInactive / 2)),
+        wauChangePercent,
+        daysInactive: input.daysInactive,
+        coreFeatureAdoptionPercent,
+        licenseUtilizationPercent,
+        monthlyLogins: Math.max(4, 95 - input.daysInactive * 2),
+        previousMonthLogins: 92,
+      },
+      subscription: {
+        planName: input.planName || 'Growth',
+        arr: input.arr,
+        currency: orgSettings.currency || '$',
+        billingCycle: 'annual',
+        status: riskLevel === 'critical' ? 'at-risk' : 'active',
+        renewalDate: nextYear.toISOString().split('T')[0],
+        startDate: new Date().toISOString().split('T')[0],
+        seatsTotal: 25,
+        seatsAssigned: Math.max(4, Math.round((licenseUtilizationPercent / 100) * 25)),
+      },
+      supportTickets: Array.from({ length: Math.min(input.openTickets, 3) }).map((_, tIdx) => ({
+        id: `TKT-${(now % 10000) + tIdx}`,
+        title: `Open support issue #${tIdx + 1}`,
+        severity: riskLevel === 'critical' ? 'urgent' : 'medium',
+        status: 'open',
+        createdAt: `${Math.max(1, input.daysInactive - 1)} days ago`,
+      })),
+      timeline: [
+        {
+          id: `tl-${now}`,
+          date: 'Today',
+          type: 'contract-change',
+          title: 'Customer Added',
+          description: `Account ${input.company} added and scored at ${score}% churn risk.`,
+        },
+      ],
+      pastActions: [],
     };
 
-    try {
-      await saveCustomerToDatabase(updatedCustomer);
-      setCustomers((prev) => prev.map((customer) => customer.id === customerId ? updatedCustomer : customer));
-      closeExecutionModal();
-      showToast(
-        'Intervention Logged',
-        `Retention action saved for ${updatedCustomer.company}. Customer risk profile updated.`,
-        'success'
-      );
-    } catch (error) {
-      console.error('Could not persist retention action:', error);
-      showToast('Save Failed', 'The intervention could not be saved to the database. No changes were applied.', 'error');
-    }
+    setCustomers((prev) => {
+      const nextList = [newCustomer, ...prev];
+      void saveDatasetForOrg(currentOrganization.id, nextList);
+      return nextList;
+    });
+    setSelectedCustomerId(newCustomer.id);
+    setIsAddCustomerOpen(false);
+    replaceHistorySnapshot({ modal: 'none', customerId: newCustomer.id });
+    showToast(
+      'Customer Added',
+      `${newCustomer.name} (${newCustomer.company}) added with ${newCustomer.churnProbability}% churn risk.`,
+      'success'
+    );
+    return newCustomer;
+  };
+
+  const deleteCustomer = (customerId: string) => {
+    setCustomers((prev) => {
+      const nextList = prev.filter((c) => c.id !== customerId);
+      void saveDatasetForOrg(currentOrganization.id, nextList);
+      if (selectedCustomerId === customerId) {
+        setSelectedCustomerId(nextList[0]?.id || '');
+      }
+      return nextList;
+    });
+    showToast('Customer Removed', 'Customer record removed from workspace.', 'info');
   };
 
   const viewCustomer360 = (customerId: string) => {
     setSelectedCustomerId(customerId);
-    setCurrentTab('customer-360');
+    setCustomer360SubTabState('overview');
+    pushHistorySnapshot({
+      tab: 'customer-360',
+      customerId,
+      customer360SubTab: 'overview',
+      modal: 'none',
+    });
+    setCurrentTabState('customer-360');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const viewAiActionsForCustomer = (customerId: string) => {
     setSelectedCustomerId(customerId);
-    setCurrentTab('ai-actions');
+    pushHistorySnapshot({
+      tab: 'ai-actions',
+      customerId,
+      modal: 'none',
+    });
+    setCurrentTabState('ai-actions');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const importCustomers = async (importedList: Customer[]) => {
-    try {
-      for (const customer of importedList) {
-        await createCustomerInDatabase(customer);
-      }
-      setCustomers((prev) => [...importedList, ...prev]);
-      setIsOnboardingOpen(false);
-      showToast(
-        'Data Ingestion Complete',
-        `Successfully saved ${importedList.length} customer records to the database.`,
-        'success'
-      );
-    } catch (error) {
-      console.error('Customer import failed:', error);
-      showToast('Import Failed', 'Some customer records could not be saved. Please check the data and retry.', 'error');
+  const maybeTrainAfterImport = (dataset: Customer[]) => {
+    if (dataset.length < 4) return;
+    const atRiskCutoff = orgSettings.riskThresholdAtRisk || 50;
+    const trained = trainChurnModelOnDataset(dataset, atRiskCutoff);
+    if (trained) {
+      setChurnModel(trained);
     }
+  };
+
+  const importCustomers = (importedList: Customer[], replace = false) => {
+    if (importedList.length > 0) {
+      if (replace) {
+        setCustomers(importedList);
+        setSelectedCustomerId(importedList[0].id);
+        void saveDatasetForOrg(currentOrganization.id, importedList);
+        maybeTrainAfterImport(importedList);
+      } else {
+        setCustomers((prev) => {
+          const nextList = [...importedList, ...prev];
+          void saveDatasetForOrg(currentOrganization.id, nextList);
+          maybeTrainAfterImport(nextList);
+          return nextList;
+        });
+        setSelectedCustomerId(importedList[0].id);
+      }
+    }
+    setIsOnboardingOpen(false);
+    replaceHistorySnapshot({ modal: 'none' });
+    showToast(
+      'Customers Imported',
+      `Successfully loaded and scored ${importedList.length.toLocaleString()} customer records.`,
+      'success'
+    );
   };
 
   const toggleIntegration = (id: string) => {
@@ -492,61 +1356,105 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             ...item,
             status: nextStatus,
             connected: nextStatus === 'connected',
-            lastSync: nextStatus === 'connected' ? 'Just now' : item.lastSync,
+            lastSync: nextStatus === 'connected' ? 'Just now' : undefined,
           };
         }
         return item;
       })
     );
-    showToast('Integration Status Updated', 'Sync configuration and status updated.', 'info');
+    showToast('Integration Updated', 'Connector status updated.', 'info');
   };
 
-  const importCsvCustomers = async (rows: any[]) => {
+  const importCsvCustomers = (rows: any[], replace = false) => {
+    const criticalCutoff = orgSettings.riskThresholdCritical || 80;
+    const atRiskCutoff = orgSettings.riskThresholdAtRisk || 50;
     const newItems: Customer[] = rows.map((r, i) => {
-      const arrNum = parseInt(r.arr.replace(/[^0-9]/g, '')) || 35000;
+      const arrNum =
+        typeof r.arr === 'number'
+          ? r.arr
+          : parseInt(String(r.arr || '').replace(/[^0-9]/g, ''), 10) || 24000;
+      const name = r.name || `Customer ${i + 1}`;
+      const company = r.company || name;
+      const daysInactive = r.daysInactive ?? 7;
+      const openTickets = r.openTickets ?? 0;
+      const features = extractFeaturesFromInputs({
+        daysInactive,
+        openTickets,
+        wauChangePercent: daysInactive > 14 ? -28 : 4,
+        coreFeatureAdoptionPercent: Math.max(20, 86 - daysInactive),
+        licenseUtilizationPercent: Math.max(25, 88 - daysInactive),
+        arr: arrNum,
+      });
+      const ml = predictChurnFromFeatures(features, churnModel, criticalCutoff, atRiskCutoff);
+      const score = r.churnProbability ?? ml.probability;
+      const riskLevel: RiskLevel =
+        score >= criticalCutoff
+          ? 'critical'
+          : score >= atRiskCutoff
+          ? 'at-risk'
+          : score >= 30
+          ? 'monitor'
+          : 'healthy';
+      const nextYear = new Date();
+      nextYear.setFullYear(nextYear.getFullYear() + 1);
+      const wauChange = daysInactive > 14 ? -28 : 4;
+      const featureAdoption = Math.max(20, 86 - daysInactive);
+      const seatUtilization = Math.max(25, 88 - daysInactive);
+      const topDriver = ml.contributions.find(
+        (x) => x.direction === 'increases-risk'
+      )?.key;
+      const recommendedAction = deriveRecommendedAction({
+        name,
+        company,
+        planName: r.planName || 'Growth',
+        arr: arrNum,
+        currency: orgSettings.currency || '$',
+        daysInactive,
+        openTickets,
+        wauChangePercent: wauChange,
+        coreFeatureAdoptionPercent: featureAdoption,
+        licenseUtilizationPercent: seatUtilization,
+        churnProbability: score,
+        riskLevel,
+        topDriver,
+      });
+
       return {
         id: `cust-imported-${Date.now()}-${i}`,
-        name: r.name,
-        company: r.company,
-        logoText: r.name.substring(0, 2).toUpperCase(),
-        industry: 'B2B Software',
+        name,
+        company,
+        logoText: name.substring(0, 2).toUpperCase(),
+        industry: r.industry || 'B2B Software',
         companySize: '50-250 employees',
-        contactEmail: `admin@${r.company.toLowerCase().replace(/\s+/g, '')}.com`,
-        contactRole: 'VP Operations',
-        churnProbability: 58,
-        riskLevel: 'at-risk' as const,
+        contactEmail: r.email || `contact@${company.toLowerCase().replace(/[^a-z0-9]/g, '')}.com`,
+        contactRole: 'Primary Contact',
+        churnProbability: score,
+        riskLevel,
         customerValue: arrNum,
-        revenueAtRisk: Math.round(arrNum * 0.7),
-        lastActivityDate: r.lastActive || '2 days ago',
-        primaryRiskReasons: [
-          'Recent drop in core module adoption',
-          'Elevated unresolved support tickets',
-        ],
-        aiSummary: `Telemetry signals indicate a drop in active seats over the last month for ${r.company}. Immediate workflow review recommended.`,
-        recommendedAction: {
-          type: 'personal-outreach' as ActionType,
-          title: 'Direct Personal Outreach',
-          rationale: 'Review current workflow friction with primary operations champion.',
-          expectedImpact: 'Estimated +24% churn reduction upon resolution.',
-          successProbability: 72,
-        },
+        revenueAtRisk: riskLevel === 'healthy' ? 0 : Math.round(arrNum * (score / 100)),
+        lastActivityDate: r.lastActive || `${daysInactive} days ago`,
+        primaryRiskReasons: ml.contributions
+          .filter((x) => x.direction === 'increases-risk')
+          .slice(0, 2)
+          .map((x) => `${x.label}: ${x.rawValue}`),
+        aiSummary: `${company} scored ${score}% churn risk based on usage and ticket metrics.`,
+        recommendedAction,
         usage: {
-          weeklyActiveUsers: 14,
-          wauChangePercent: -22,
-          monthlyLogins: 45,
-          previousMonthLogins: 75,
-          coreFeatureAdoptionPercent: 48,
-          licenseUtilizationPercent: 55,
-          daysInactive: 12,
+          weeklyActiveUsers: Math.max(2, 20 - Math.floor(daysInactive / 2)),
+          wauChangePercent: daysInactive > 14 ? -28 : 4,
+          monthlyLogins: Math.max(4, 90 - daysInactive * 2),
+          previousMonthLogins: 90,
+          coreFeatureAdoptionPercent: Math.max(20, 86 - daysInactive),
+          licenseUtilizationPercent: Math.max(25, 88 - daysInactive),
+          daysInactive,
         },
         subscription: {
-          planName: 'Enterprise Growth',
+          planName: r.planName || 'Growth',
           arr: arrNum,
-          mrr: Math.round(arrNum / 12),
-          currency: '$',
+          currency: orgSettings.currency || '$',
           billingCycle: 'annual' as const,
-          renewalDate: '2026-12-31',
-          startDate: '2025-12-31',
+          renewalDate: nextYear.toISOString().split('T')[0],
+          startDate: new Date().toISOString().split('T')[0],
           status: 'active' as const,
           seatsTotal: 25,
           seatsAssigned: 14,
@@ -557,79 +1465,131 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             id: `tl-imp-${Date.now()}-${i}`,
             date: 'Today',
             type: 'contract-change' as const,
-            title: 'Account Ingested via CSV',
-            description: 'Customer record imported and baseline churn score calculated.',
+            title: 'Imported via CSV',
+            description: 'Customer record imported and scored.',
           },
         ],
         pastActions: [],
       };
     });
 
-    try {
-      for (const customer of newItems) {
-        await createCustomerInDatabase(customer);
-      }
-      setCustomers((prev) => [...newItems, ...prev]);
-      showToast('CSV Import Complete', `${newItems.length} customers saved permanently.`, 'success');
-    } catch (error) {
-      console.error('CSV customer import failed:', error);
-      showToast('CSV Import Failed', 'Customer records could not be saved to the database.', 'error');
+    if (replace && newItems.length > 0) {
+      setCustomers(newItems);
+      setSelectedCustomerId(newItems[0].id);
+      void saveDatasetForOrg(currentOrganization.id, newItems);
+      maybeTrainAfterImport(newItems);
+    } else if (newItems.length > 0) {
+      setCustomers((prev) => {
+        const nextList = [...newItems, ...prev];
+        void saveDatasetForOrg(currentOrganization.id, nextList);
+        maybeTrainAfterImport(nextList);
+        return nextList;
+      });
+      setSelectedCustomerId(newItems[0].id);
     }
   };
 
   const markAllNotificationsRead = () => {
-    setNotifications((prev) => prev.map((n) => ({ ...n, unread: false })));
+    setReadNotificationIds(notifications.map((n) => n.id));
   };
 
-  const openAuthModal = (mode: 'signin' | 'register' | 'personas' | 'forgot-password' = 'signin') => {
+  const openAuthModal = (mode: 'signin' | 'register' | 'forgot-password' = 'signin') => {
     setAuthModalMode(mode);
     setIsAuthModalOpen(true);
+    pushHistorySnapshot({ modal: 'auth' });
   };
 
   const closeAuthModal = () => {
     setIsAuthModalOpen(false);
+    if (window.history.state?.modal === 'auth') {
+      window.history.back();
+    }
   };
 
   const login = (email: string, _password?: string) => {
-    const existingDemo = demoUsers.find(
-      (u) => u.email.toLowerCase() === email.trim().toLowerCase()
-    );
+    const cleanEmail = email.trim().toLowerCase();
+    const existingUser = registeredUsers.find((u) => u.email.toLowerCase() === cleanEmail);
 
-    if (existingDemo) {
+    if (existingUser) {
       setCurrentUser({
-        ...existingDemo,
-        organization: existingDemo.organizationName,
+        ...existingUser,
+        organization: existingUser.organizationName,
       });
-      if (existingDemo.organizationId && existingDemo.organizationId !== currentOrgId) {
-        const matchedOrg = organizations.find((o) => o.id === existingDemo.organizationId);
-        if (matchedOrg) setCurrentOrgId(matchedOrg.id);
+      const matchedOrg = organizations.find((o) => o.id === existingUser.organizationId) || organizations[0];
+      if (matchedOrg) {
+        setCurrentOrgId(matchedOrg.id);
       }
     } else {
-      const generatedName = email.split('@')[0].replace(/[._]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+      const localPart = cleanEmail.split('@')[0] || 'User';
+      const formattedName =
+        localPart
+          .replace(/[._-]+/g, ' ')
+          .replace(/\b\w/g, (c) => c.toUpperCase())
+          .trim() || 'Workspace Owner';
+
+      let targetOrg = organizations[0];
+      if (!targetOrg) {
+        const domainPart = cleanEmail.split('@')[1]?.split('.')[0] || 'Workspace';
+        const orgName =
+          domainPart.toLowerCase() === 'gmail' ||
+          domainPart.toLowerCase() === 'outlook' ||
+          domainPart.toLowerCase() === 'yahoo'
+            ? `${formattedName}'s Workspace`
+            : `${domainPart.charAt(0).toUpperCase() + domainPart.slice(1)} Workspace`;
+        const newOrgId = `org-${Date.now()}`;
+        targetOrg = {
+          ...FALLBACK_ORGANIZATION,
+          id: newOrgId,
+          name: orgName,
+          slug: orgName.toLowerCase().replace(/[^a-z0-9]/g, '-').slice(0, 24),
+          domain: cleanEmail.split('@')[1] || '',
+          createdAt: new Date().toISOString().split('T')[0],
+          teamMembers: [
+            {
+              id: `tm-${Date.now()}`,
+              name: formattedName,
+              email: cleanEmail,
+              role: 'CS Director',
+              status: 'active',
+              joinedDate: 'Today',
+              avatarText: formattedName.substring(0, 2).toUpperCase(),
+            },
+          ],
+        };
+        setOrganizations((prev) => [targetOrg, ...prev]);
+      }
+
+      setCurrentOrgId(targetOrg.id);
       const newUser: UserProfile = {
         id: `user-${Date.now()}`,
-        name: generatedName || 'Retention Specialist',
-        email,
-        role: 'Retention Operations Lead',
+        name: formattedName,
+        email: cleanEmail,
+        role: 'Customer Success Lead',
         department: 'Customer Success',
-        organizationId: currentOrgId,
-        organizationName: currentOrganization.name,
-        avatar: (generatedName || 'RS').substring(0, 2).toUpperCase(),
-        joinedDate: 'Just now',
+        organizationId: targetOrg.id,
+        organizationName: targetOrg.name,
+        avatar: formattedName.substring(0, 2).toUpperCase(),
+        joinedDate: 'Today',
         twoFactorEnabled: false,
       };
-      setCurrentUser({ ...newUser, organization: currentOrganization.name });
-      setDemoUsers((prev) => [newUser, ...prev]);
+      setCurrentUser({ ...newUser, organization: targetOrg.name });
+      setRegisteredUsers((prev) => [newUser, ...prev]);
     }
 
     setIsAuthenticated(true);
+    setHasCompletedOrgSetup(true);
+    setCurrentTabState('action-center');
     setIsAuthModalOpen(false);
-    showToast('Signed in successfully', `Welcome back, ${email}`, 'success');
+    setNavBackStack([]);
+    replaceHistorySnapshot({ tab: 'action-center', modal: 'none' });
+    showToast('Signed in successfully', `Welcome back, ${cleanEmail}.`, 'success');
     return true;
   };
 
   const register = (name: string, email: string, _password?: string, companyName?: string) => {
-    const orgName = companyName?.trim() || `${name}'s Organization`;
+    const cleanName = name.trim();
+    const cleanEmail = email.trim();
+    const orgName = companyName?.trim() || `${cleanName}'s Organization`;
     const newOrgId = `org-${Date.now()}`;
     const newOrgSlug = orgName.toLowerCase().replace(/[^a-z0-9]/g, '-').slice(0, 24);
 
@@ -637,94 +1597,91 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       id: newOrgId,
       name: orgName,
       slug: newOrgSlug,
-      domain: email.split('@')[1] || `${newOrgSlug}.io`,
-      industry: 'B2B Software & SaaS',
+      domain: cleanEmail.split('@')[1] || '',
+      industry: 'B2B SaaS & Cloud Infrastructure',
       companySize: '50-200 employees',
-      retentionGoal: 'Protect Annual Contracts & achieve >115% Net Retention Rate',
+      retentionGoal: 'Reduce churn and protect recurring revenue',
       targetNrrPercent: 115,
       currency: '$',
-      timezone: 'America/New_York (EST)',
+      timezone: 'UTC',
       riskThresholdCritical: 80,
       riskThresholdAtRisk: 50,
       criticalRiskThreshold: 80,
       atRiskThreshold: 50,
       slaHoursCritical: 24,
       autoAiAnalysis: true,
-      slackAlertsEnabled: true,
-      emailAlertsEnabled: true,
+      slackAlertsEnabled: false,
+      emailAlertsEnabled: false,
       planTier: 'growth',
       membersCount: 1,
       createdAt: new Date().toISOString().split('T')[0],
-      monitoredTriggers: [
-        'Weekly active user engagement drop > 35%',
-        'Admin inactivity > 21 days',
-        'Support tickets with negative sentiment',
-      ],
-      connectedIntegrationsCount: 2,
+      monitoredTriggers: [],
+      connectedIntegrationsCount: 0,
       teamMembers: [
         {
           id: `tm-${Date.now()}`,
-          name,
-          email,
+          name: cleanName,
+          email: cleanEmail,
           role: 'CS Director',
           status: 'active',
           joinedDate: 'Today',
-          avatarText: name.substring(0, 2).toUpperCase(),
+          avatarText: cleanName.substring(0, 2).toUpperCase(),
         },
       ],
     };
 
     const newUser: UserProfile = {
       id: `user-${Date.now()}`,
-      name,
-      email,
-      role: 'Head of Customer Success',
-      department: 'Executive CS Leadership',
+      name: cleanName,
+      email: cleanEmail,
+      role: 'Customer Success Lead',
+      department: 'Customer Success',
       organizationId: newOrgId,
       organizationName: orgName,
-      avatar: name.substring(0, 2).toUpperCase(),
+      avatar: cleanName.substring(0, 2).toUpperCase(),
       joinedDate: 'Today',
       twoFactorEnabled: false,
     };
 
     setOrganizations((prev) => [newOrg, ...prev]);
     setCurrentOrgId(newOrgId);
-    setDemoUsers((prev) => [newUser, ...prev]);
+    setRegisteredUsers((prev) => [newUser, ...prev.filter((u) => u.email.toLowerCase() !== cleanEmail.toLowerCase())]);
     setCurrentUser({ ...newUser, organization: orgName });
+    setCustomers([]);
+    setSelectedCustomerId('');
+    setChurnModel(null);
     setIsAuthenticated(true);
+    setHasCompletedOrgSetup(false);
+    setOrgSetupGateStageState('org');
     setIsAuthModalOpen(false);
+    setOrgSetupMode('edit');
+    setNavBackStack([]);
+    replaceHistorySnapshot({ tab: 'action-center', orgSetupStage: 'org', modal: 'none' });
 
-    showToast('Account & Organization Created', `Welcome to your new workspace: ${orgName}`, 'success');
-
-    // Prompt organization setup modal to configure retention goals & triggers
-    setTimeout(() => {
-      setOrgSetupMode('edit');
-      setIsOrgSetupOpen(true);
-    }, 500);
+    showToast('Account Created', `Workspace initialized for ${orgName}.`, 'success');
   };
 
   const logout = () => {
     setIsAuthenticated(false);
-    showToast('Logged Out', 'You have been safely signed out of your workspace.', 'info');
+    setHasCompletedOrgSetup(false);
+    setCurrentTabState('action-center');
+    setAuthGateModeState('signin');
+    setNavBackStack([]);
+    replaceHistorySnapshot({ tab: 'action-center', authMode: 'signin', modal: 'none' });
+    showToast('Signed Out', 'You have been signed out of your workspace.', 'info');
   };
 
-  const switchDemoUser = (userId: string) => {
-    const targetUser = demoUsers.find((u) => u.id === userId);
-    if (targetUser) {
-      setCurrentUser({
-        ...targetUser,
-        organization: targetUser.organizationName,
-      });
-      if (targetUser.organizationId && targetUser.organizationId !== currentOrgId) {
-        const targetOrg = organizations.find((o) => o.id === targetUser.organizationId);
-        if (targetOrg) {
-          setCurrentOrgId(targetOrg.id);
-        }
-      }
-      setIsAuthenticated(true);
-      setIsAuthModalOpen(false);
-      showToast('Switched Persona', `Active profile: ${targetUser.name} (${targetUser.role})`, 'info');
-    }
+  const reopenOrgSetupFlow = () => {
+    setOrgSetupMode('edit');
+    setOrgSetupGateStageState('org');
+    setHasCompletedOrgSetup(false);
+  };
+
+  const restartStepByStepFlow = () => {
+    setIsAuthenticated(false);
+    setHasCompletedOrgSetup(false);
+    setCurrentTabState('action-center');
+    setNavBackStack([]);
   };
 
   const updateUserProfile = (updates: Partial<UserProfile>) => {
@@ -738,14 +1695,17 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     showToast('Profile Updated', 'Your profile details have been saved.', 'success');
   };
 
-  // Organization Methods
   const openOrgSetup = (mode: 'create' | 'edit' = 'create') => {
     setOrgSetupMode(mode);
     setIsOrgSetupOpen(true);
+    pushHistorySnapshot({ modal: 'org-setup' });
   };
 
   const closeOrgSetup = () => {
     setIsOrgSetupOpen(false);
+    if (window.history.state?.modal === 'org-setup') {
+      window.history.back();
+    }
   };
 
   const switchOrganization = (orgId: string) => {
@@ -762,8 +1722,12 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   };
 
-  const saveOrganizationSetup = (setupData: Partial<OrganizationProfile>, andSwitch = true) => {
-    if (orgSetupMode === 'create' || !setupData.id) {
+  const saveOrganizationSetup = (
+    setupData: Partial<OrganizationProfile>,
+    andSwitch = true,
+    completeGate = true
+  ) => {
+    if (orgSetupMode === 'create' || !setupData.id || setupData.id === 'org-default') {
       const newId = `org-${Date.now()}`;
       const newSlug = (setupData.name || 'Workspace')
         .toLowerCase()
@@ -771,33 +1735,23 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         .slice(0, 24);
 
       const createdOrg: OrganizationProfile = {
+        ...FALLBACK_ORGANIZATION,
         id: newId,
         name: setupData.name || 'New Organization',
         slug: setupData.slug || newSlug,
-        domain: setupData.domain || `${newSlug}.com`,
+        domain: setupData.domain || '',
         industry: setupData.industry || 'B2B SaaS',
         companySize: setupData.companySize || '50-200 employees',
-        retentionGoal: setupData.retentionGoal || 'Achieve >115% Net Retention Rate',
+        retentionGoal: setupData.retentionGoal || 'Reduce churn and protect recurring revenue',
         targetNrrPercent: setupData.targetNrrPercent || 115,
         currency: setupData.currency || '$',
-        timezone: setupData.timezone || 'America/New_York (EST)',
         riskThresholdCritical: setupData.riskThresholdCritical || 80,
         riskThresholdAtRisk: setupData.riskThresholdAtRisk || 50,
         criticalRiskThreshold: setupData.riskThresholdCritical || 80,
         atRiskThreshold: setupData.riskThresholdAtRisk || 50,
-        slaHoursCritical: setupData.slaHoursCritical || 24,
-        autoAiAnalysis: setupData.autoAiAnalysis ?? true,
-        slackAlertsEnabled: setupData.slackAlertsEnabled ?? true,
-        emailAlertsEnabled: setupData.emailAlertsEnabled ?? true,
-        planTier: setupData.planTier || 'growth',
         membersCount: setupData.teamMembers?.length || 1,
         createdAt: new Date().toISOString().split('T')[0],
-        monitoredTriggers: setupData.monitoredTriggers || [
-          'Weekly active users drop > 40%',
-          'Admin inactivity > 30 days',
-        ],
-        connectedIntegrationsCount: setupData.connectedIntegrationsCount || 3,
-        teamMembers: setupData.teamMembers || [
+        teamMembers: setupData.teamMembers || (currentUser.email ? [
           {
             id: `tm-${Date.now()}`,
             name: currentUser.name,
@@ -805,9 +1759,9 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             role: 'CS Director',
             status: 'active',
             joinedDate: 'Today',
-            avatarText: currentUser.avatar || 'ME',
+            avatarText: currentUser.avatar || 'OW',
           },
-        ],
+        ] : []),
       };
 
       setOrganizations((prev) => [createdOrg, ...prev]);
@@ -820,7 +1774,7 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           organization: createdOrg.name,
         }));
       }
-      showToast('Organization Created', `${createdOrg.name} has been configured and launched.`, 'success');
+      showToast('Organization Created', `${createdOrg.name} has been configured.`, 'success');
     } else {
       const targetId = setupData.id || currentOrganization.id;
       setOrganizations((prev) =>
@@ -845,10 +1799,17 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           organization: setupData.name || prev.organization,
         }));
       }
-      showToast('Organization Updated', 'Workspace parameters and retention rules saved.', 'success');
+      showToast('Organization Updated', 'Workspace settings saved.', 'success');
     }
 
     setIsOrgSetupOpen(false);
+    replaceHistorySnapshot({ modal: 'none' });
+    if (completeGate && !hasCompletedOrgSetup) {
+      setHasCompletedOrgSetup(true);
+      setCurrentTabState('action-center');
+      setNavBackStack([]);
+      replaceHistorySnapshot({ tab: 'action-center', modal: 'none' });
+    }
   };
 
   const inviteTeamMember = (member: { name: string; email: string; role: TeamMember['role'] }) => {
@@ -876,7 +1837,7 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       })
     );
 
-    showToast('Invitation Sent', `An invitation has been dispatched to ${member.email}.`, 'success');
+    showToast('Invitation Sent', `Invitation recorded for ${member.email}.`, 'success');
   };
 
   const removeTeamMember = (memberId: string) => {
@@ -893,10 +1854,21 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return org;
       })
     );
-    showToast('Team Member Removed', 'Access privileges revoked.', 'info');
+    showToast('Team Member Removed', 'Access removed.', 'info');
   };
 
   const updateOrgSettings = (newSettings: Partial<OrganizationSettings>) => {
+    const nextCritical =
+      newSettings.riskThresholdCritical ??
+      newSettings.criticalRiskThreshold ??
+      orgSettings.riskThresholdCritical ??
+      80;
+    const nextAtRisk =
+      newSettings.riskThresholdAtRisk ??
+      newSettings.atRiskThreshold ??
+      orgSettings.riskThresholdAtRisk ??
+      50;
+
     setOrgSettings((prev) => ({ ...prev, ...newSettings }));
     setOrganizations((prev) =>
       prev.map((org) => {
@@ -904,11 +1876,12 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           return {
             ...org,
             name: newSettings.name ?? org.name,
+            industry: newSettings.industry ?? org.industry,
             currency: newSettings.currency ?? org.currency,
-            riskThresholdCritical: newSettings.riskThresholdCritical ?? org.riskThresholdCritical,
-            riskThresholdAtRisk: newSettings.riskThresholdAtRisk ?? org.riskThresholdAtRisk,
-            criticalRiskThreshold: newSettings.criticalRiskThreshold ?? newSettings.riskThresholdCritical ?? org.criticalRiskThreshold,
-            atRiskThreshold: newSettings.atRiskThreshold ?? newSettings.riskThresholdAtRisk ?? org.atRiskThreshold,
+            riskThresholdCritical: nextCritical,
+            riskThresholdAtRisk: nextAtRisk,
+            criticalRiskThreshold: nextCritical,
+            atRiskThreshold: nextAtRisk,
             slackAlertsEnabled: newSettings.slackAlertsEnabled ?? org.slackAlertsEnabled,
             emailAlertsEnabled: newSettings.emailAlertsEnabled ?? org.emailAlertsEnabled,
           };
@@ -916,7 +1889,56 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return org;
       })
     );
-    showToast('Settings Updated', 'Retention platform configurations saved successfully.', 'success');
+
+    if (
+      (newSettings.riskThresholdCritical !== undefined ||
+        newSettings.riskThresholdAtRisk !== undefined ||
+        newSettings.criticalRiskThreshold !== undefined ||
+        newSettings.atRiskThreshold !== undefined) &&
+      customers.length > 0
+    ) {
+      const nextCurrency = newSettings.currency ?? orgSettings.currency ?? '$';
+      setCustomers((prev) => {
+        const reclassified = prev.map((c) => {
+          const prob = c.churnProbability;
+          const riskLevel: Customer['riskLevel'] =
+            prob >= nextCritical
+              ? 'critical'
+              : prob >= nextAtRisk
+              ? 'at-risk'
+              : prob >= 30
+              ? 'monitor'
+              : 'healthy';
+          const openTickets =
+            c.supportTickets?.filter((t) => t.status !== 'resolved').length ?? 0;
+          const updatedAction = deriveRecommendedAction({
+            name: c.name,
+            company: c.company,
+            planName: c.subscription?.planName || 'Growth',
+            arr: c.customerValue,
+            currency: nextCurrency,
+            daysInactive: c.usage?.daysInactive ?? 0,
+            openTickets,
+            wauChangePercent: c.usage?.wauChangePercent ?? 0,
+            coreFeatureAdoptionPercent: c.usage?.coreFeatureAdoptionPercent ?? 60,
+            licenseUtilizationPercent: c.usage?.licenseUtilizationPercent ?? 65,
+            churnProbability: prob,
+            riskLevel,
+          });
+          return {
+            ...c,
+            riskLevel,
+            revenueAtRisk:
+              riskLevel === 'healthy' ? 0 : Math.round(c.customerValue * (prob / 100)),
+            recommendedAction: updatedAction,
+          };
+        });
+        void saveDatasetForOrg(currentOrganization.id, reclassified);
+        return reclassified;
+      });
+    }
+
+    showToast('Settings Updated', 'Workspace settings saved successfully.', 'success');
   };
 
   return (
@@ -924,31 +1946,68 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       value={{
         currentTab,
         setCurrentTab,
+        riskSubView,
+        setRiskSubView,
+        customer360SubTab,
+        setCustomer360SubTab,
+        orgSetupGateStage,
+        setOrgSetupGateStage,
+        authGateMode,
+        setAuthGateMode,
+        canGoBack,
+        previousTabLabel,
+        goBack,
         selectedCustomerId,
         setSelectedCustomerId,
         selectedCustomer,
         customers,
-        campaigns,
-        experiments,
+        churnModel,
+        retrainChurnModel,
+        deleteChurnModel,
+        deleteDataset,
+        addCustomer,
+        deleteCustomer,
+        isAddCustomerOpen,
+        openAddCustomer: () => {
+          setIsAddCustomerOpen(true);
+          pushHistorySnapshot({ modal: 'add-customer' });
+        },
+        closeAddCustomer: () => {
+          setIsAddCustomerOpen(false);
+          if (window.history.state?.modal === 'add-customer') {
+            window.history.back();
+          }
+        },
         integrations,
         toggleIntegration,
         orgSettings,
         setOrgSettings,
         updateOrgSettings,
+        hasCompletedOrgSetup,
+        setHasCompletedOrgSetup,
+        reopenOrgSetupFlow,
+        restartStepByStepFlow,
         executionModal,
         openExecutionModal,
+        openExecutionStep,
         closeExecutionModal,
         executeRetentionAction,
+        updateActionOutcome,
         isOnboardingOpen,
-        openOnboarding: () => setIsOnboardingOpen(true),
-        closeOnboarding: () => setIsOnboardingOpen(false),
+        openOnboarding: () => {
+          setIsOnboardingOpen(true);
+          pushHistorySnapshot({ modal: 'onboarding' });
+        },
+        closeOnboarding: () => {
+          setIsOnboardingOpen(false);
+          if (window.history.state?.modal === 'onboarding') {
+            window.history.back();
+          }
+        },
         importCustomers,
         importCsvCustomers,
-
-        // Auth
         isAuthenticated,
         currentUser,
-        demoUsers,
         isAuthModalOpen,
         authModalMode,
         openAuthModal,
@@ -956,10 +2015,7 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         login,
         register,
         logout,
-        switchDemoUser,
         updateUserProfile,
-
-        // Organization
         organizations,
         currentOrganization,
         isOrgSetupOpen,
@@ -970,8 +2026,6 @@ export const RetentionProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         saveOrganizationSetup,
         inviteTeamMember,
         removeTeamMember,
-
-        // Notifications
         notifications,
         markAllNotificationsRead,
         isNotificationsOpen,

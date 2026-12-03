@@ -7,13 +7,14 @@ import React, { useState } from 'react';
 import { RetentionProvider, useRetention } from './context/RetentionContext';
 import { Sidebar } from './components/layout/Sidebar';
 import { Header } from './components/layout/Header';
+import { AuthGateView } from './components/onboarding/AuthGateView';
+import { OrgSetupGateView } from './components/onboarding/OrgSetupGateView';
 import { ActionCenterView } from './components/actionCenter/ActionCenterView';
 import { CustomersView } from './components/customers/CustomersView';
 import { Customer360View } from './components/customers/Customer360View';
 import { RiskCenterView } from './components/riskCenter/RiskCenterView';
 import { AiActionsView } from './components/aiActions/AiActionsView';
-import { CampaignsView } from './components/campaigns/CampaignsView';
-import { ExperimentsView } from './components/experiments/ExperimentsView';
+import { ActionExecutionView } from './components/execution/ActionExecutionView';
 import { ImpactView } from './components/impact/ImpactView';
 import { IntegrationsView } from './components/integrations/IntegrationsView';
 import { SettingsView } from './components/settings/SettingsView';
@@ -21,11 +22,30 @@ import { ActionExecutionModal } from './components/execution/ActionExecutionModa
 import { OnboardingModal } from './components/onboarding/OnboardingModal';
 import { AuthModal } from './components/auth/AuthModal';
 import { OrgSetupModal } from './components/organization/OrgSetupModal';
+import { AddCustomerModal } from './components/customers/AddCustomerModal';
 import { ToastContainer } from './components/common/ToastContainer';
 
 const MainContent: React.FC = () => {
-  const { currentTab } = useRetention();
+  const { currentTab, isAuthenticated, hasCompletedOrgSetup } = useRetention();
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+
+  if (!isAuthenticated) {
+    return (
+      <>
+        <AuthGateView />
+        <ToastContainer />
+      </>
+    );
+  }
+
+  if (!hasCompletedOrgSetup) {
+    return (
+      <>
+        <OrgSetupGateView />
+        <ToastContainer />
+      </>
+    );
+  }
 
   const renderActiveView = () => {
     switch (currentTab) {
@@ -39,10 +59,8 @@ const MainContent: React.FC = () => {
         return <RiskCenterView />;
       case 'ai-actions':
         return <AiActionsView />;
-      case 'campaigns':
-        return <CampaignsView />;
-      case 'experiments':
-        return <ExperimentsView />;
+      case 'action-execution':
+        return <ActionExecutionView />;
       case 'impact':
         return <ImpactView />;
       case 'integrations':
@@ -56,13 +74,11 @@ const MainContent: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col lg:flex-row text-slate-800 antialiased selection:bg-blue-100 selection:text-blue-900 font-sans">
-      {/* Primary Sidebar */}
       <Sidebar
         mobileOpen={mobileSidebarOpen}
         setMobileOpen={setMobileSidebarOpen}
       />
 
-      {/* Main App Canvas */}
       <div className="flex-1 flex flex-col min-w-0">
         <Header setMobileOpen={setMobileSidebarOpen} />
 
@@ -71,11 +87,11 @@ const MainContent: React.FC = () => {
         </main>
       </div>
 
-      {/* Overlays & Modals */}
       <ActionExecutionModal />
       <OnboardingModal />
       <AuthModal />
       <OrgSetupModal />
+      <AddCustomerModal />
       <ToastContainer />
     </div>
   );
@@ -88,4 +104,3 @@ export default function App() {
     </RetentionProvider>
   );
 }
-
