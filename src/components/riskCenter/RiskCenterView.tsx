@@ -55,7 +55,7 @@ export const RiskCenterView: React.FC = () => {
 
   // Queue filters & search/sort state
   const [searchQuery, setSearchQuery] = useState('');
-  const [sortBy, setSortBy] = useState<QueueSortOption>('risk');
+  const [sortBy, setSortBy] = useState<QueueSortOption>('revenueAtRisk');
   const [filterRiskLevel, setFilterRiskLevel] = useState<RiskLevel | 'all'>('all');
   const [filterIndustry, setFilterIndustry] = useState<string>('all');
   const [filterMinArr, setFilterMinArr] = useState<number>(0);
@@ -143,10 +143,16 @@ export const RiskCenterView: React.FC = () => {
         return true;
       })
       .sort((a, b) => {
-        if (sortBy === 'revenueAtRisk') return (b.revenueAtRisk || 0) - (a.revenueAtRisk || 0);
+        if (sortBy === 'revenueAtRisk') {
+          const revDiff = (b.revenueAtRisk || 0) - (a.revenueAtRisk || 0);
+          if (revDiff !== 0) return revDiff;
+          return b.churnProbability - a.churnProbability;
+        }
         if (sortBy === 'arr') return b.customerValue - a.customerValue;
         if (sortBy === 'inactivity') return (b.usage.daysInactive || 0) - (a.usage.daysInactive || 0);
-        return b.churnProbability - a.churnProbability;
+        const probDiff = b.churnProbability - a.churnProbability;
+        if (probDiff !== 0) return probDiff;
+        return (b.revenueAtRisk || 0) - (a.revenueAtRisk || 0);
       });
   }, [
     customers,
@@ -211,11 +217,11 @@ export const RiskCenterView: React.FC = () => {
     filterIndustry !== 'all' ||
     filterMinArr > 0 ||
     filterMinInactivity > 0 ||
-    sortBy !== 'risk';
+    sortBy !== 'revenueAtRisk';
 
   const resetAllFilters = () => {
     setSearchQuery('');
-    setSortBy('risk');
+    setSortBy('revenueAtRisk');
     setFilterRiskLevel('all');
     setFilterIndustry('all');
     setFilterMinArr(0);
@@ -477,10 +483,10 @@ export const RiskCenterView: React.FC = () => {
                       id="sort-risk-queue-select"
                       value={sortBy}
                       onChange={(e) => setSortBy(e.target.value as QueueSortOption)}
-                      className="w-full text-xs bg-slate-50 border border-slate-200 rounded-lg p-2 text-slate-800 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      className="w-full text-xs bg-slate-50 border border-slate-200 rounded-lg p-2 text-slate-800 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-500 font-medium"
                     >
+                      <option value="revenueAtRisk">Highest Revenue at Risk (Default)</option>
                       <option value="risk">Highest Churn Risk</option>
-                      <option value="revenueAtRisk">Highest Revenue at Risk</option>
                       <option value="arr">Highest Contract ARR</option>
                       <option value="inactivity">Most Days Inactive</option>
                     </select>
@@ -545,9 +551,16 @@ export const RiskCenterView: React.FC = () => {
               {/* Prioritized Risk Queue */}
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="text-sm font-bold text-slate-900 tabular-nums">
-                    Prioritized Accounts ({atRiskList.length.toLocaleString()})
-                  </h2>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="text-sm font-bold text-slate-900 tabular-nums">
+                      Prioritized Accounts ({atRiskList.length.toLocaleString()})
+                    </h2>
+                    {sortBy === 'revenueAtRisk' && (
+                      <span className="text-[11px] font-semibold text-rose-700 bg-rose-50 border border-rose-200/80 px-2.5 py-0.5 rounded-full">
+                        Grouped &amp; ordered by highest revenue at risk
+                      </span>
+                    )}
+                  </div>
                   <span className="text-xs text-slate-500">
                     {churnModel
                       ? `Scored by ${churnModel.algorithm} (${churnModel.version})`
@@ -570,7 +583,8 @@ export const RiskCenterView: React.FC = () => {
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    {paginatedRiskList.map((customer) => {
+                    {paginatedRiskList.map((customer, idx) => {
+                      const rankNum = (safePage - 1) * PAGE_SIZE + idx + 1;
                       const isCrit = customer.riskLevel === 'critical';
                       const openTicketsCount = customer.supportTickets.filter(
                         (t) => t.status !== 'resolved'
@@ -593,19 +607,25 @@ export const RiskCenterView: React.FC = () => {
                         >
                           <div className="space-y-1.5 min-w-0">
                             <div className="flex flex-wrap items-center gap-2 text-xs">
+                              <span className="text-[11px] font-bold text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded-md tabular-nums">
+                                #{rankNum}
+                              </span>
                               <span className="text-sm font-bold text-slate-900">{customer.name}</span>
                               <span className="text-slate-400">·</span>
                               <span className="text-slate-600 font-medium">{customer.company}</span>
                               <span className="text-slate-400">·</span>
+                              <span className="font-bold text-xs px-2 py-0.5 rounded-md bg-rose-50 text-rose-700 border border-rose-200/80 tabular-nums">
+                                At Risk: {currency}{(customer.revenueAtRisk || 0).toLocaleString()}
+                              </span>
                               <span
-                                className={`font-bold tabular-nums ${
+                                className={`font-semibold tabular-nums px-2 py-0.5 rounded-md text-xs ${
                                   isCrit
-                                    ? 'text-rose-700'
+                                    ? 'bg-rose-100 text-rose-800'
                                     : customer.riskLevel === 'at-risk'
-                                    ? 'text-amber-700'
+                                    ? 'bg-amber-100 text-amber-800'
                                     : customer.riskLevel === 'monitor'
-                                    ? 'text-blue-700'
-                                    : 'text-emerald-700'
+                                    ? 'bg-blue-100 text-blue-800'
+                                    : 'bg-emerald-100 text-emerald-800'
                                 }`}
                               >
                                 {customer.churnProbability}% Churn Risk ({customer.riskLevel})
