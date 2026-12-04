@@ -11,7 +11,7 @@ const PORT = 3000;
 
 app.use(express.json({ limit: "10mb" }));
 
-const GEMINI_MODEL = "gemini-4-hydrogen";
+const GEMINI_MODEL = "gemini-2.5-flash";
 
 // Lazy initialize Gemini client
 let aiClient: GoogleGenAI | null = null;

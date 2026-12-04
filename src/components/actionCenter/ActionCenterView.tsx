@@ -3,7 +3,6 @@ import { useRetention } from '../../context/RetentionContext';
 import { Customer } from '../../types/retention';
 import {
   AlertOctagon,
-  AlertTriangle,
   ArrowUpRight,
   Sparkles,
   DollarSign,
@@ -32,7 +31,6 @@ export const ActionCenterView: React.FC = () => {
 
   const {
     criticalCount,
-    totalAtRiskCount,
     totalRevenueAtRisk,
     customersSavedCount,
     priorityList,
@@ -101,7 +99,6 @@ export const ActionCenterView: React.FC = () => {
     const total = customers.length || 1;
     return {
       criticalCount: crit,
-      totalAtRiskCount: crit + risk,
       totalRevenueAtRisk: revAtRisk,
       customersSavedCount: saved,
       priorityList: top4,
@@ -181,23 +178,8 @@ export const ActionCenterView: React.FC = () => {
         </div>
       </div>
 
-      {/* Primary KPI Strip - Exactly 4 focused cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-        {/* Customers at Risk */}
-        <div className="p-4 sm:p-5 rounded-xl bg-white border border-slate-200/80 shadow-xs">
-          <div className="flex items-center justify-between text-slate-500 text-xs font-medium">
-            <span>Customers at Risk</span>
-            <AlertTriangle className="w-4 h-4 text-amber-500" />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2 tabular-nums">
-            <span className="text-2xl sm:text-3xl font-bold text-slate-900">{totalAtRiskCount}</span>
-            <span className="text-xs text-amber-600 font-medium">Needs review</span>
-          </div>
-          <p className="text-[11px] text-slate-400 mt-1">
-            Accounts above {orgSettings.riskThresholdAtRisk || 50}% churn probability
-          </p>
-        </div>
-
+      {/* Primary KPI Strip - 3 focused cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
         {/* Critical Customers */}
         <div className="p-4 sm:p-5 rounded-xl bg-white border border-rose-200/80 shadow-xs bg-rose-50/20">
           <div className="flex items-center justify-between text-rose-700 text-xs font-medium">

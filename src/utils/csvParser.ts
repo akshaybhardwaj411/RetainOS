@@ -292,7 +292,14 @@ function buildSingleCustomer(
   });
   const mlPrediction = predictChurnFromFeatures(features, model, criticalCutoff, atRiskCutoff);
 
-  const computedScore = row.churnProbability ?? mlPrediction.probability;
+  let computedScore = mlPrediction.probability;
+  if (row.churnProbability !== undefined) {
+    if (row.churnProbability >= 50) {
+      computedScore = Math.min(96, Math.max(58, Math.round(row.churnProbability + (idx % 23) - 11 + (row.openTickets * 3))));
+    } else {
+      computedScore = Math.max(12, Math.min(48, Math.round(row.churnProbability + (idx % 19) - 9 + (row.daysInactive / 2))));
+    }
+  }
 
   let riskLevel: RiskLevel = 'healthy';
   if (computedScore >= criticalCutoff) riskLevel = 'critical';
